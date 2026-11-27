@@ -1,0 +1,120 @@
+# transcribe
+
+A command-line tool that takes a folder of audio or video recordings and, for each one:
+
+1. converts and splits the audio into chunks with **ffmpeg** (16 kHz mono mp3, 10 minutes each);
+2. transcribes every chunk with **`microsoft/mai-transcribe-2`** via [OpenRouter](https://openrouter.ai);
+3. cleans up grammar, punctuation and mis-heard words with **`tencent/hy4-flash`**;
+4. *(optional, `--notes`)* generates structured study notes in Markdown with the same model.
+
+The clean-up and the notes are always written **in the language of the recording**: an Italian
+lecture gives Italian notes, an English meeting gives English notes. Nothing gets translated.
+
+## Requirements
+
+- Python 3.12+
+- [ffmpeg](https://ffmpeg.org) (it includes `ffprobe`)
+- An [OpenRouter API key](https://openrouter.ai/keys)
+
+Install ffmpeg:
+
+```bash
+brew install ffmpeg          # macOS
+sudo apt install ffmpeg      # Debian / Ubuntu
+winget install ffmpeg        # Windows
+```
+
+## Installation
+
+Install it as a standalone command with [uv](https://docs.astral.sh/uv/) (recommended) or [pipx](https://pipx.pypa.io).
+Either one puts `transcribe` on your `PATH` in its own isolated environment.
+
+```bash
+# straight from GitHub
+uv tool install git+https://github.com/nicecraftz/transcribe
+
+# or from a local clone
+git clone https://github.com/nicecraftz/transcribe
+cd transcribe
+uv tool install .
+```
+
+With pipx, replace `uv tool install` with `pipx install`.
+
+Update or uninstall it later with:
+
+```bash
+uv tool upgrade transcribe
+uv tool uninstall transcribe
+```
+
+> If `transcribe` isn't found after installing, run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
+
+### API key
+
+`transcribe` looks for `OPENROUTER_API_KEY` in this order:
+
+1. an environment variable that is already set (`export OPENROUTER_API_KEY=...`);
+2. a `.env` file in the current folder or one of its parent folders;
+3. the user config file `~/.config/transcribe/.env` (or `$XDG_CONFIG_HOME/transcribe/.env`).
+
+The simplest setup is the config file, which works from any folder:
+
+```bash
+mkdir -p ~/.config/transcribe
+echo 'OPENROUTER_API_KEY=sk-or-v1-...' > ~/.config/transcribe/.env
+```
+
+See [.env.example](.env.example) for the other variables you can set there.
+
+## Usage
+
+```bash
+transcribe ~/Recordings            # transcript + cleaned-up transcript
+transcribe ~/Recordings --notes    # ...plus study notes
+```
+
+| Option | What it does |
+| --- | --- |
+| `-n`, `--notes` | also generate structured notes (`notes.md`) |
+| `--raw` | skip the clean-up pass and keep only the raw transcript (combine with `--notes` to make notes from the raw text) |
+| `-o DIR` | output folder (default: `<folder>/transcripts`) |
+| `-r` | include subfolders |
+| `-l it` / `-l auto` | language of the audio (default: `auto`). Setting it can improve accuracy |
+| `-p "Computer networks, TCP, Dijkstra"` | gives the transcription model hints: the topic, technical terms, names |
+| `--chunk-minutes 5` | shorter chunks if the provider times out |
+| `--force` | reprocess files that are already done |
+| `--keep-audio` | keep the temporary audio chunks |
+| `--transcribe-model`, `--llm-model` | change the models (you can also set them in `.env`) |
+
+Supported formats: mp3, wav, m4a, aac, flac, ogg, opus, webm, aiff, amr, and video files
+(mp4, mov, mkv…), from which only the audio track is extracted.
+
+## Output
+
+```
+<folder>/transcripts/<recording name>/
+├── transcript_raw.md   # the text exactly as the speech-to-text model returned it
+├── transcript.md       # after the clean-up pass
+├── notes.md            # structured notes (only with --notes)
+└── .work/              # per-chunk cache
+```
+
+Each chunk is saved to `.work/` as soon as it's done. If the command is interrupted (rate limit,
+network), run it again and it resumes where it stopped without paying for the transcription twice.
+Recordings that are already done are skipped.
+
+The cache also makes `--notes` something you can add later: run `transcribe folder/` first, and
+when you run `transcribe folder/ --notes` only the notes get generated, from the cached transcripts.
+
+## Customizing
+
+To change the clean-up style or the notes layout, edit [src/transcribe/prompts.py](src/transcribe/prompts.py),
+then reinstall with `uv tool install --force .`.
+
+### Development
+
+```bash
+uv sync
+uv run transcribe ~/Recordings
+```
