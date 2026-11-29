@@ -138,8 +138,22 @@ the new version sees it: if you also changed a setting since then, use `--force`
 
 ## Customizing
 
-To change the clean-up style or the notes layout, edit [src/transcribe/prompts.py](src/transcribe/prompts.py),
-then reinstall with `uv tool install --force .`.
+To change the clean-up style or the notes layout without reinstalling, put your own system prompt
+in the user config folder, `~/.config/transcribe/prompts/` (or `$XDG_CONFIG_HOME/transcribe/prompts/`):
+
+| File | Replaces |
+| --- | --- |
+| `cleanup.md` | the clean-up instructions (`correction_system` in [prompts.py](src/transcribe/prompts.py)) |
+| `notes.md` | the notes instructions and layout (`notes_system` in [prompts.py](src/transcribe/prompts.py)) |
+
+Copy the built-in prompt from [src/transcribe/prompts.py](src/transcribe/prompts.py) as a starting
+point. Write `{language_rule}` where the instruction to answer in the recording's language should
+go. Other braces are left as they are. A missing or empty file means the built-in prompt is used.
+The run prints which custom prompts are in use.
+
+The transcript itself is always sent the same way, so you only control the instructions. Editing a
+prompt file counts as a settings change: the next run redoes clean-up and notes (for `cleanup.md`)
+or only the notes (for `notes.md`), and never re-transcribes.
 
 ### Development
 

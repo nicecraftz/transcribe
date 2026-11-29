@@ -90,19 +90,18 @@ def _chat(client: OpenAI, model: str, system: str, user: str) -> ChatResult:
     return ChatResult(_THINK_RE.sub("", content).strip(), _cost(resp))
 
 
-def correct(client: OpenAI, model: str, text: str, previous_tail: str, language_rule: str) -> ChatResult:
-    return _chat(
-        client, model,
-        prompts.correction_system(language_rule),
-        prompts.correction_user(text, previous_tail),
-    )
+def correct(client: OpenAI, model: str, text: str, previous_tail: str, system: str) -> ChatResult:
+    """`system`: the clean-up system prompt, built-in or the user's (see `Settings.cleanup_system`)."""
+    return _chat(client, model, system, prompts.correction_user(text, previous_tail))
 
 
 def make_notes(
-    client: OpenAI, model: str, text: str, title: str, language_rule: str, timestamps: bool = False
+    client: OpenAI, model: str, text: str, title: str, system: str, timestamps: bool = False
 ) -> ChatResult:
-    """`timestamps`: the text carries [mm:ss] markers, and the notes should cite them."""
-    system = prompts.notes_system(language_rule)
+    """`system`: the notes system prompt, built-in or the user's (see `Settings.notes_system`).
+
+    `timestamps`: the text carries [mm:ss] markers, and the notes should cite them.
+    """
     if timestamps:
         system += "\n" + prompts.NOTES_TIMESTAMPS
     return _chat(client, model, system, prompts.notes_user(text, title))
