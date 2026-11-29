@@ -1,0 +1,97 @@
+"""A fake OpenRouter client with the same surface as the `openai.OpenAI` methods the tool uses.
+
+It returns canned text and records every call, so tests can check exactly what was (and
+wasn't) sent without network access or spending money.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+CLEANUP_MARKER = "You proofread"
+
+
+def chunk_index(path: str | Path) -> int:
+    """`.../chunk_002.mp3` → 2."""
+    m = re.search(r"(\d+)\.\w+$", str(path))
+    if not m:
+        raise ValueError(f"not a chunk file: {path}")
+    return int(m.group(1))
+
+
+def default_transcript(index: int) -> str:
+    return f"raw words of chunk {index}"
+
+
+def default_cleanup(text: str) -> str:
+    return f"Cleaned: {text}"
+
+
+def default_notes(text: str) -> str:
+    return "# Notes\n\n## Summary\nA summary."
+
+
+@dataclass
+class Call:
+    kind: str  # "transcription" | "cleanup" | "notes"
+    model: str
+    kwargs: dict[str, Any]
+    chunk: int | None = None  # transcription only
+    system: str | None = None  # chat only
+    user: str | None = None  # chat only
+
+
+@dataclass
+class FakeClient:
+    """Pass functions to change what each call returns; raise from them to simulate a failure."""
+
+    transcript: Callable[[int], str] = default_transcript
+    cleanup: Callable[[str], str] = default_cleanup
+    notes: Callable[[str], str] = default_notes
+    calls: list[Call] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.audio = SimpleNamespace(transcriptions=SimpleNamespace(create=self._transcribe))
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._chat))
+
+    # --- what the tests look at -------------------------------------------------
+    def of(self, kind: str) -> list[Call]:
+        return [c for c in self.calls if c.kind == kind]
+
+    def chunks_transcribed(self) -> list[int]:
+        return [c.chunk for c in self.of("transcription")]
+
+    # --- the SDK surface ----------------------------------------------------------
+    def _transcribe(self, *, model: str, file, **kwargs):
+        index = chunk_index(file.name)
+        file.read()  # like the SDK, consume the upload
+        self.calls.append(Call("transcription", model, kwargs, chunk=index))
+        return SimpleNamespace(text=self.transcript(index))
+
+    def _chat(self, *, model: str, messages: list[dict], **kwargs):
+        system, user = messages[0]["content"], messages[1]["content"]
+        is_cleanup = CLEANUP_MARKER in system
+        kind = "cleanup" if is_cleanup else "notes"
+        self.calls.append(Call(kind, model, kwargs, system=system, user=user))
+        if is_cleanup:
+            chunk_text = user.split("Chunk to correct:\n", 1)[1]
+            content = self.cleanup(chunk_text)
+        else:
+            content = self.notes(user)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+def fail_on(indexes: set[int], then: Callable[[int], str] = default_transcript) -> Callable[[int], str]:
+    """A transcript function that raises for the given chunk indexes."""
+
+    def transcript(index: int) -> str:
+        if index in indexes:
+            raise RuntimeError(f"simulated failure on chunk {index}")
+        return then(index)
+
+    return transcript

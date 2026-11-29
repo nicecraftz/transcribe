@@ -117,4 +117,6 @@ then reinstall with `uv tool install --force .`.
 ```bash
 uv sync
 uv run transcribe ~/Recordings
+uv run pytest        # offline tests: a fake OpenRouter client and tiny generated audio (needs ffmpeg)
+uv run ruff check .
 ```
