@@ -98,6 +98,8 @@ Supported formats: mp3, wav, m4a, aac, flac, ogg, opus, webm, aiff, amr, and vid
 <folder>/transcripts/<recording name>/
 ├── transcript_raw.md   # the text exactly as the speech-to-text model returned it
 ├── transcript.md       # after the clean-up pass
+├── transcript.srt      # subtitles, timed from the raw transcript's word timings
+├── transcript.vtt      # the same subtitles in WebVTT
 ├── notes.md            # structured notes (only with --notes)
 └── .work/              # per-chunk cache
 ```

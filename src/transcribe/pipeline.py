@@ -23,7 +23,7 @@ from pathlib import Path
 from openai import OpenAI
 from rich.console import Console
 
-from . import audio, openrouter, prompts
+from . import audio, openrouter, prompts, subtitles
 from .parallel import run_parallel
 
 LANGUAGE_NAMES = {
@@ -236,6 +236,9 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
     chunks = audio.split_audio(src, work / "chunks", s.chunk_minutes)
     console.print(f"  duration {minutes:.1f} min → {len(chunks)} chunk(s)")
 
+    # Measured, not i × chunk length: real chunk lengths drift by a few milliseconds.
+    offsets = subtitles.chunk_offsets([audio.duration_seconds(c) for c in chunks])
+
     def cache_file(i: int) -> Path:
         return work / f"raw_{i:03d}.txt"
 
@@ -244,9 +247,13 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
         console.print(f"  [dim]{len(chunks) - len(todo)} chunk(s) already transcribed[/dim]")
 
     def transcribe_chunk(i: int) -> str:
-        text = openrouter.transcribe(client, chunks[i], s.transcribe_model, s.language, s.prompt)
-        write_atomic(cache_file(i), text)
-        return text
+        result = openrouter.transcribe(client, chunks[i], s.transcribe_model, s.language, s.prompt)
+        if result.words is not None:
+            # Written before the text: a chunk counts as cached once its text exists.
+            words = [w.shifted(offsets[i]).to_json() for w in result.words]
+            write_atomic(_words_file(work, i), json.dumps(words))
+        write_atomic(cache_file(i), result.text)
+        return result.text
 
     run_parallel(
         [lambda i=i: transcribe_chunk(i) for i in todo],
@@ -258,6 +265,41 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
     if not s.keep_audio:
         shutil.rmtree(work / "chunks", ignore_errors=True)
     return parts
+
+
+def _words_file(work: Path, i: int) -> Path:
+    return work / f"words_{i:03d}.json"
+
+
+def load_word_timings(work: Path, n_chunks: int) -> list[list[subtitles.WordTiming] | None]:
+    """Each chunk's word timings, relative to the recording, or None where none were cached."""
+    result: list[list[subtitles.WordTiming] | None] = []
+    for i in range(n_chunks):
+        try:
+            data = json.loads(_words_file(work, i).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            result.append(None)
+            continue
+        result.append([subtitles.WordTiming.from_json(d) for d in data])
+    return result
+
+
+def _write_subtitles(work: Path, out_dir: Path, raw_parts: list[str], console: Console) -> None:
+    timings = load_word_timings(work, len(raw_parts))
+    missing = sum(1 for text, words in zip(raw_parts, timings, strict=True) if text.strip() and words is None)
+    if missing:
+        console.print(
+            f"  [yellow]subtitles skipped: {missing} chunk(s) have no word timings (the model didn't "
+            "return them, or an older version transcribed them). --redo transcription re-transcribes."
+            "[/yellow]"
+        )
+        return
+    words = [w for chunk in timings if chunk for w in chunk]
+    if not words:
+        return
+    cues = subtitles.build_cues(words)
+    write_atomic(out_dir / "transcript.srt", subtitles.to_srt(cues))
+    write_atomic(out_dir / "transcript.vtt", subtitles.to_vtt(cues))
 
 
 def _redo_message(plan: Plan, s: Settings) -> str:
@@ -296,6 +338,7 @@ def process_recording(
     raw_parts = _transcribe(client, src, work, s, console)
     raw_text = "\n\n".join(p for p in raw_parts if p)
     write_atomic(out_dir / "transcript_raw.md", f"# {src.stem}\n\n{raw_text}\n")
+    _write_subtitles(work, out_dir, raw_parts, console)
 
     if not raw_text.strip():
         console.print("  [yellow]empty transcript: no speech detected[/yellow]")

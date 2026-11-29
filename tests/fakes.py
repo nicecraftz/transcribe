@@ -28,6 +28,12 @@ def default_transcript(index: int) -> str:
     return f"raw words of chunk {index}"
 
 
+def fake_words(text: str) -> list[SimpleNamespace]:
+    """Word timings relative to the chunk: one word every 0.3 s, each lasting 0.25 s."""
+    return [SimpleNamespace(word=w, start=round(0.3 * n, 3), end=round(0.3 * n + 0.25, 3))
+            for n, w in enumerate(text.split())]
+
+
 def default_cleanup(text: str) -> str:
     return f"Cleaned: {text}"
 
@@ -53,6 +59,7 @@ class FakeClient:
     transcript: Callable[[int], str] = default_transcript
     cleanup: Callable[[str], str] = default_cleanup
     notes: Callable[[str], str] = default_notes
+    word_timings: bool = True  # False: the model returns text only, like one without word timings
     calls: list[Call] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -71,7 +78,10 @@ class FakeClient:
         index = chunk_index(file.name)
         file.read()  # like the SDK, consume the upload
         self.calls.append(Call("transcription", model, kwargs, chunk=index))
-        return SimpleNamespace(text=self.transcript(index))
+        text = self.transcript(index)
+        if not self.word_timings:
+            return SimpleNamespace(text=text)
+        return SimpleNamespace(text=text, words=fake_words(text))
 
     def _chat(self, *, model: str, messages: list[dict], **kwargs):
         system, user = messages[0]["content"], messages[1]["content"]
