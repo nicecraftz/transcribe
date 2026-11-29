@@ -4,19 +4,26 @@ Every step saves its result in `<output>/<name>/.work/`, so if something is
 interrupted (rate limit, network) running the command again resumes where it
 stopped without paying for the transcription twice. It also means you can run
 once without `--notes` and later add `--notes`: only the notes get generated.
+
+`.work/manifest.json` records the settings each step's cached result was made with.
+When a setting changes, that step and every step after it are redone; earlier steps
+stay cached.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 from dataclasses import dataclass
+from enum import IntEnum
 from pathlib import Path
 
 from openai import OpenAI
 from rich.console import Console
 
-from . import audio, openrouter
+from . import audio, openrouter, prompts
 
 LANGUAGE_NAMES = {
     "ar": "Arabic", "de": "German", "en": "English", "es": "Spanish", "fr": "French",
@@ -24,6 +31,22 @@ LANGUAGE_NAMES = {
     "pl": "Polish", "pt": "Portuguese", "ru": "Russian", "sv": "Swedish", "tr": "Turkish",
     "uk": "Ukrainian", "zh": "Chinese",
 }
+
+
+class Step(IntEnum):
+    """The cached steps, in pipeline order. Redoing a step redoes every step after it."""
+
+    TRANSCRIPTION = 0
+    CLEANUP = 1
+    NOTES = 2
+
+    @property
+    def key(self) -> str:
+        return ("transcription", "cleanup", "notes")[self]
+
+    @property
+    def label(self) -> str:
+        return ("transcription", "clean-up", "notes")[self]
 
 
 @dataclass
@@ -47,35 +70,50 @@ class Settings:
             rule += f" (The recording is expected to be in {name}.)"
         return rule
 
+    def enabled(self, step: Step) -> bool:
+        if step is Step.CLEANUP:
+            return not self.raw_only
+        if step is Step.NOTES:
+            return self.make_notes
+        return True
 
-def output_folders(recordings: list[Path], src_dir: Path, out_root: Path) -> dict[Path, Path]:
-    """Map each recording to its own output folder.
 
-    A recording's folder is named after the file without its extension (`lesson.mp3` →
-    `lesson/`). When several recordings in the same folder share that name (`lesson.mp3`
-    and `lesson.mp4`), each of them keeps its extension instead (`lesson.mp3/`,
-    `lesson.mp4/`), so they never share an output or a cache. Names are compared ignoring
-    case, because the default filesystems on macOS and Windows do.
-    """
-    def key(rec: Path, name: str) -> tuple[Path, str]:
-        return rec.relative_to(src_dir).parent, name.casefold()
+# --- settings fingerprints ---------------------------------------------------------
 
-    stems: dict[tuple[Path, str], int] = {}
-    for rec in recordings:
-        stems[key(rec, rec.stem)] = stems.get(key(rec, rec.stem), 0) + 1
+def _digest(*texts: str) -> str:
+    return hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16]
 
-    folders: dict[Path, Path] = {}
-    taken: dict[tuple[Path, str], Path] = {}
-    for rec in recordings:
-        name = rec.name if stems[key(rec, rec.stem)] > 1 else rec.stem
-        if (other := taken.get(key(rec, name))) is not None:
-            raise SystemExit(
-                f"{other.relative_to(src_dir)} and {rec.relative_to(src_dir)} would share the output "
-                f"folder '{name}'. Rename one of them."
-            )
-        taken[key(rec, name)] = rec
-        folders[rec] = out_root / rec.relative_to(src_dir).parent / name
-    return folders
+
+def fingerprints(s: Settings) -> dict[Step, dict[str, str | None]]:
+    """Everything that goes into each step's result, other than the output of earlier steps."""
+    return {
+        Step.TRANSCRIPTION: {
+            "model": s.transcribe_model,
+            "language": s.language,
+            "prompt": s.prompt,
+            "chunk minutes": repr(s.chunk_minutes),
+        },
+        Step.CLEANUP: {
+            "model": s.llm_model,
+            "prompt": _digest(
+                prompts.correction_system(s.language_rule),
+                prompts.correction_user("{text}", ""),
+                prompts.correction_user("{text}", "{previous}"),
+            ),
+        },
+        Step.NOTES: {
+            "model": s.llm_model,
+            "prompt": _digest(prompts.notes_system(s.language_rule), prompts.notes_user("{text}", "{title}")),
+            "source": "raw transcript" if s.raw_only else "cleaned transcript",
+        },
+    }
+
+
+def _read_manifest(work: Path) -> dict[str, dict] | None:
+    try:
+        return json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -85,12 +123,19 @@ def write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _cached(path: Path, compute) -> str:
-    if path.exists():
-        return path.read_text(encoding="utf-8")
-    text = compute()
-    write_atomic(path, text)
-    return text
+def _write_manifest(work: Path, manifest: dict[str, dict]) -> None:
+    write_atomic(work / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
+# --- deciding what a run does -----------------------------------------------------
+
+@dataclass
+class Plan:
+    """What processing a recording will do. Computing it never writes anything."""
+
+    skip: bool
+    redo_from: Step | None = None  # cached results from this step onward are discarded
+    reason: str | None = None
 
 
 def _final_file(out_dir: Path, s: Settings) -> Path:
@@ -99,6 +144,78 @@ def _final_file(out_dir: Path, s: Settings) -> Path:
     if s.raw_only:
         return out_dir / "transcript_raw.md"
     return out_dir / "transcript.md"
+
+
+def plan_recording(out_dir: Path, s: Settings) -> Plan:
+    work = out_dir / ".work"
+    if s.force:
+        return Plan(skip=False, redo_from=Step.TRANSCRIPTION, reason="--force")
+
+    manifest = _read_manifest(work)
+    if manifest is None:
+        # No manifest: a fresh recording, or a work folder from before manifests existed,
+        # whose cached results are trusted as they are (see `_adopt_legacy`).
+        return Plan(skip=_final_file(out_dir, s).exists())
+
+    current = fingerprints(s)
+    missing = False
+    for step in Step:
+        if not s.enabled(step):
+            continue
+        stored = manifest.get(step.key)
+        if stored is None:
+            missing = True
+            continue
+        changed = [k for k in current[step] if stored.get(k) != current[step][k]]
+        if changed:
+            return Plan(
+                skip=False, redo_from=step,
+                reason=f"{step.label} settings changed ({', '.join(changed)})",
+            )
+    return Plan(skip=_final_file(out_dir, s).exists() and not missing)
+
+
+def _invalidate(work: Path, step: Step) -> None:
+    """Delete the cached results of `step` and of every step after it."""
+    if step is Step.TRANSCRIPTION:
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        return
+    patterns = ["notes.md*"]
+    if step is Step.CLEANUP:
+        patterns.append("corrected_*")
+    for pattern in patterns:
+        for f in work.glob(pattern):
+            f.unlink()
+
+
+def _adopt_legacy(work: Path, out_dir: Path, s: Settings) -> dict[str, dict]:
+    """Record a manifest for a work folder made before manifests existed.
+
+    Its cached results are trusted as they are and recorded as made with the current
+    settings. Notes were not cached back then, so an existing `notes.md` becomes the cache.
+    """
+    current = fingerprints(s)
+    manifest: dict[str, dict] = {}
+    if (work / "transcription.done").exists():
+        manifest[Step.TRANSCRIPTION.key] = current[Step.TRANSCRIPTION]
+        if any(work.glob("corrected_*.txt")):
+            manifest[Step.CLEANUP.key] = current[Step.CLEANUP]
+        notes = out_dir / "notes.md"
+        if s.make_notes and notes.exists():
+            write_atomic(work / "notes.md", notes.read_text(encoding="utf-8").rstrip("\n"))
+            manifest[Step.NOTES.key] = current[Step.NOTES]
+    return manifest
+
+
+# --- the steps ----------------------------------------------------------------------
+
+def _cached(path: Path, compute) -> str:
+    if path.exists():
+        return path.read_text(encoding="utf-8")
+    text = compute()
+    write_atomic(path, text)
+    return text
 
 
 def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Console) -> list[str]:
@@ -127,17 +244,37 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
     return parts
 
 
+def _redo_message(plan: Plan, s: Settings) -> str:
+    steps = [step.label for step in Step if step >= plan.redo_from and s.enabled(step)]
+    listed = " and ".join(steps) if len(steps) < 3 else ", ".join(steps[:-1]) + " and " + steps[-1]
+    return f"  [yellow]{plan.reason}: redoing {listed}[/yellow]"
+
+
 def process_recording(
     client: OpenAI, src: Path, out_dir: Path, s: Settings, console: Console
 ) -> Path:
-    if _final_file(out_dir, s).exists() and not s.force:
+    plan = plan_recording(out_dir, s)
+    work = out_dir / ".work"
+    if plan.skip:
+        if work.is_dir() and _read_manifest(work) is None:
+            _write_manifest(work, _adopt_legacy(work, out_dir, s))
         console.print("  [dim]already processed, skipping (use --force to redo)[/dim]")
         return out_dir
 
-    work = out_dir / ".work"
-    if s.force and work.exists():
-        shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)
+    manifest = _read_manifest(work)
+    if manifest is None:
+        manifest = _adopt_legacy(work, out_dir, s)
+    if plan.redo_from is not None:
+        console.print(_redo_message(plan, s))
+        _invalidate(work, plan.redo_from)
+        manifest = {k: v for k, v in manifest.items() if Step[k.upper()] < plan.redo_from}
+    # From here on, every cached result in `work` is made with the current settings.
+    current = fingerprints(s)
+    for step in Step:
+        if s.enabled(step):
+            manifest[step.key] = current[step]
+    _write_manifest(work, manifest)
 
     # 1. transcription
     raw_parts = _transcribe(client, src, work, s, console)
@@ -168,8 +305,43 @@ def process_recording(
 
     # 3. notes (opt-in)
     if s.make_notes:
-        console.print("  [green]generating notes[/green]")
-        notes = openrouter.make_notes(client, s.llm_model, text, src.name, s.language_rule)
+        notes_cache = work / "notes.md"
+        if not notes_cache.exists():
+            console.print("  [green]generating notes[/green]")
+        notes = _cached(
+            notes_cache,
+            lambda: openrouter.make_notes(client, s.llm_model, text, src.name, s.language_rule),
+        )
         write_atomic(out_dir / "notes.md", notes + "\n")
 
     return out_dir
+
+
+def output_folders(recordings: list[Path], src_dir: Path, out_root: Path) -> dict[Path, Path]:
+    """Map each recording to its own output folder.
+
+    A recording's folder is named after the file without its extension (`lesson.mp3` →
+    `lesson/`). When several recordings in the same folder share that name (`lesson.mp3`
+    and `lesson.mp4`), each of them keeps its extension instead (`lesson.mp3/`,
+    `lesson.mp4/`), so they never share an output or a cache. Names are compared ignoring
+    case, because the default filesystems on macOS and Windows do.
+    """
+    def key(rec: Path, name: str) -> tuple[Path, str]:
+        return rec.relative_to(src_dir).parent, name.casefold()
+
+    stems: dict[tuple[Path, str], int] = {}
+    for rec in recordings:
+        stems[key(rec, rec.stem)] = stems.get(key(rec, rec.stem), 0) + 1
+
+    folders: dict[Path, Path] = {}
+    taken: dict[tuple[Path, str], Path] = {}
+    for rec in recordings:
+        name = rec.name if stems[key(rec, rec.stem)] > 1 else rec.stem
+        if (other := taken.get(key(rec, name))) is not None:
+            raise SystemExit(
+                f"{other.relative_to(src_dir)} and {rec.relative_to(src_dir)} would share the output "
+                f"folder '{name}'. Rename one of them."
+            )
+        taken[key(rec, name)] = rec
+        folders[rec] = out_root / rec.relative_to(src_dir).parent / name
+    return folders

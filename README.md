@@ -110,6 +110,18 @@ Recordings that are already done are skipped.
 The cache also makes `--notes` something you can add later: run `transcribe folder/` first, and
 when you run `transcribe folder/ --notes` only the notes get generated, from the cached transcripts.
 
+The cache remembers the settings each step was made with (`.work/manifest.json`). If you change
+one, only the affected step and the steps after it are redone, and the run says why:
+
+| You change | Redone |
+| --- | --- |
+| `--transcribe-model`, `-l`, `-p`, `--chunk-minutes` | transcription, clean-up, notes |
+| `--llm-model`, or the clean-up prompt | clean-up, notes |
+| the notes prompt, or `--raw` while using `--notes` | notes |
+
+Output made by a version of `transcribe` without a manifest is trusted as it is the first time
+the new version sees it: if you also changed a setting since then, use `--force` once.
+
 ## Customizing
 
 To change the clean-up style or the notes layout, edit [src/transcribe/prompts.py](src/transcribe/prompts.py),
