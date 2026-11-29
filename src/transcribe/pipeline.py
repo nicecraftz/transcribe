@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 
@@ -63,6 +63,8 @@ class Settings:
     keep_audio: bool
     redo: Step | None = None  # --redo STEP (--force is --redo transcription)
     jobs: int = 1  # chunks transcribed at the same time
+    # The user's replacements for the system prompts (see prompts.load_overrides), by step
+    prompt_overrides: dict[str, str] = field(default_factory=dict)
 
     @property
     def language_rule(self) -> str:
@@ -72,6 +74,16 @@ class Settings:
             name = LANGUAGE_NAMES.get(self.language, self.language)
             rule += f" (The recording is expected to be in {name}.)"
         return rule
+
+    def cleanup_system(self) -> str:
+        if (template := self.prompt_overrides.get("cleanup")) is not None:
+            return prompts.fill(template, self.language_rule)
+        return prompts.correction_system(self.language_rule)
+
+    def notes_system(self) -> str:
+        if (template := self.prompt_overrides.get("notes")) is not None:
+            return prompts.fill(template, self.language_rule)
+        return prompts.notes_system(self.language_rule)
 
     def enabled(self, step: Step) -> bool:
         if step is Step.CLEANUP:
@@ -99,7 +111,7 @@ def fingerprints(s: Settings) -> dict[Step, dict[str, str | None]]:
         Step.CLEANUP: {
             "model": s.llm_model,
             "prompt": _digest(
-                prompts.correction_system(s.language_rule),
+                s.cleanup_system(),
                 prompts.correction_user("{text}", ""),
                 prompts.correction_user("{text}", "{previous}"),
             ),
@@ -107,7 +119,7 @@ def fingerprints(s: Settings) -> dict[Step, dict[str, str | None]]:
         Step.NOTES: {
             "model": s.llm_model,
             "prompt": _digest(
-                prompts.notes_system(s.language_rule), prompts.notes_user("{text}", "{title}"),
+                s.notes_system(), prompts.notes_user("{text}", "{title}"),
                 prompts.NOTES_TIMESTAMPS,
             ),
             "source": "raw transcript" if s.raw_only else "cleaned transcript",
@@ -364,7 +376,7 @@ def _clean_up_chunk(
         console.print(f"  [magenta]cleaning up[/magenta] {chunk}")
 
         def attempt() -> str:
-            return _priced(costs, openrouter.correct(client, s.llm_model, raw, tail, s.language_rule))
+            return _priced(costs, openrouter.correct(client, s.llm_model, raw, tail, s.cleanup_system()))
 
         cleaned = attempt()
         if _too_short(raw, cleaned):
@@ -444,7 +456,7 @@ def process_recording(
         notes = _cached(
             notes_cache,
             lambda: _priced(costs, openrouter.make_notes(
-                client, s.llm_model, notes_text, src.name, s.language_rule, timestamps=timed
+                client, s.llm_model, notes_text, src.name, s.notes_system(), timestamps=timed
             )),
         )
         write_atomic(out_dir / "notes.md", notes + "\n")

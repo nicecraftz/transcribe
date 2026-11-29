@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import find_dotenv, load_dotenv
 from rich.console import Console
 
-from . import audio, openrouter
+from . import audio, openrouter, prompts
 from .costs import Costs
 from .pipeline import Settings, Step, output_folders, plan_recording, process_recording
 
@@ -31,10 +31,19 @@ def _default_jobs() -> int | None:
         return None  # reported as an error after parsing
 
 
-def config_file() -> Path:
-    """User-level config: $XDG_CONFIG_HOME/transcribe/.env (default ~/.config/transcribe/.env)."""
+def config_dir() -> Path:
+    """User-level config folder: $XDG_CONFIG_HOME/transcribe (default ~/.config/transcribe)."""
     base = os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config"
-    return Path(base) / "transcribe" / ".env"
+    return Path(base) / "transcribe"
+
+
+def config_file() -> Path:
+    return config_dir() / ".env"
+
+
+def prompts_dir() -> Path:
+    """Where users put files that replace the built-in prompts (see prompts.OVERRIDE_FILES)."""
+    return config_dir() / "prompts"
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -154,6 +163,12 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"No recordings found in {src_dir}")
     folders = output_folders(recordings, src_dir, out_root)
 
+    used, overrides, empty = prompts.load_overrides(prompts_dir())
+    for path in empty:
+        console.print(f"[yellow]{path} is empty: using the built-in prompt instead[/yellow]")
+    for step, path in used.items():
+        console.print(f"using custom {'clean-up' if step == 'cleanup' else step} prompt: {path}")
+
     settings = Settings(
         transcribe_model=args.transcribe_model,
         llm_model=args.llm_model,
@@ -165,6 +180,7 @@ def main(argv: list[str] | None = None) -> None:
         redo=Step.TRANSCRIPTION if args.force else Step[args.redo.upper()] if args.redo else None,
         keep_audio=args.keep_audio,
         jobs=args.jobs,
+        prompt_overrides=overrides,
     )
     if args.dry_run:
         _dry_run(recordings, folders, src_dir, settings, console)

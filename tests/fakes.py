@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-CLEANUP_MARKER = "You proofread"
 DEFAULT_COSTS = {"transcription": 0.001, "cleanup": 0.0002, "notes": 0.0005}
 
 
@@ -93,7 +92,7 @@ class FakeClient:
 
     def _chat(self, *, model: str, messages: list[dict], **kwargs):
         system, user = messages[0]["content"], messages[1]["content"]
-        is_cleanup = CLEANUP_MARKER in system
+        is_cleanup = "Chunk to correct:\n" in user  # the user message isn't overridable
         kind = "cleanup" if is_cleanup else "notes"
         self.calls.append(Call(kind, model, kwargs, system=system, user=user))
         if is_cleanup:

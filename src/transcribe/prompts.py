@@ -2,7 +2,43 @@
 
 Prompts are written in English, but every output is produced in the language of
 the transcript (see `language_rule`).
+
+Users can replace the system prompts without reinstalling: see `load_overrides`.
 """
+
+from __future__ import annotations
+
+from pathlib import Path
+
+LANGUAGE_RULE_PLACEHOLDER = "{language_rule}"
+
+# step → file in the user's prompts folder that replaces that step's system prompt
+OVERRIDE_FILES = {"cleanup": "cleanup.md", "notes": "notes.md"}
+
+
+def fill(template: str, language_rule: str) -> str:
+    """Put the language rule into a user's prompt. A plain replace, so other braces are left alone."""
+    return template.replace(LANGUAGE_RULE_PLACEHOLDER, language_rule)
+
+
+def load_overrides(folder: Path) -> tuple[dict[str, Path], dict[str, str], list[Path]]:
+    """Read the prompt files in `folder`.
+
+    Returns (files in use by step, their text by step, empty files that were ignored).
+    """
+    used: dict[str, Path] = {}
+    texts: dict[str, str] = {}
+    empty: list[Path] = []
+    for step, name in OVERRIDE_FILES.items():
+        path = folder / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not text.strip():
+            empty.append(path)
+            continue
+        used[step], texts[step] = path, text
+    return used, texts, empty
 
 
 def correction_system(language_rule: str) -> str:
