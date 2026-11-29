@@ -58,8 +58,8 @@ class Settings:
     chunk_minutes: float
     raw_only: bool
     make_notes: bool
-    force: bool
     keep_audio: bool
+    redo: Step | None = None  # --redo STEP (--force is --redo transcription)
 
     @property
     def language_rule(self) -> str:
@@ -147,11 +147,14 @@ def _final_file(out_dir: Path, s: Settings) -> Path:
 
 
 def plan_recording(out_dir: Path, s: Settings) -> Plan:
-    work = out_dir / ".work"
-    if s.force:
-        return Plan(skip=False, redo_from=Step.TRANSCRIPTION, reason="--force")
+    plan = _plan_from_settings(out_dir, s)
+    if s.redo is not None and (plan.redo_from is None or s.redo < plan.redo_from):
+        return Plan(skip=False, redo_from=s.redo, reason=f"--redo {s.redo.key}")
+    return plan
 
-    manifest = _read_manifest(work)
+
+def _plan_from_settings(out_dir: Path, s: Settings) -> Plan:
+    manifest = _read_manifest(out_dir / ".work")
     if manifest is None:
         # No manifest: a fresh recording, or a work folder from before manifests existed,
         # whose cached results are trusted as they are (see `_adopt_legacy`).
@@ -258,7 +261,7 @@ def process_recording(
     if plan.skip:
         if work.is_dir() and _read_manifest(work) is None:
             _write_manifest(work, _adopt_legacy(work, out_dir, s))
-        console.print("  [dim]already processed, skipping (use --force to redo)[/dim]")
+        console.print("  [dim]already processed, skipping (use --redo STEP to redo)[/dim]")
         return out_dir
 
     work.mkdir(parents=True, exist_ok=True)

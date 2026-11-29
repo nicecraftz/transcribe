@@ -83,7 +83,8 @@ transcribe ~/Recordings --notes    # ...plus study notes
 | `-l it` / `-l auto` | language of the audio (default: `auto`). Setting it can improve accuracy |
 | `-p "Computer networks, TCP, Dijkstra"` | gives the transcription model hints: the topic, technical terms, names |
 | `--chunk-minutes 5` | shorter chunks if the provider times out |
-| `--force` | reprocess files that are already done |
+| `--redo STEP` | redo `transcription`, `cleanup` or `notes` and the steps after it, keeping earlier steps cached (e.g. `--redo notes` regenerates only the notes) |
+| `--force` | redo everything, even for recordings that are already done (the same as `--redo transcription`) |
 | `--keep-audio` | keep the temporary audio chunks |
 | `--transcribe-model`, `--llm-model` | change the models (you can also set them in `.env`) |
 
