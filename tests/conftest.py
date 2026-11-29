@@ -29,8 +29,10 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("COLUMNS", "200")  # rich wraps output at 80 columns when it isn't a terminal
-    for var in ("TRANSCRIBE_MODEL", "LLM_MODEL", "TRANSCRIBE_LANGUAGE"):
+    for var in ("TRANSCRIBE_MODEL", "LLM_MODEL", "TRANSCRIBE_LANGUAGE", "CLEANUP_REASONING"):
         monkeypatch.delenv(var, raising=False)
+    # Which models refused to turn reasoning off is remembered for the run: start each test clean.
+    monkeypatch.setattr(openrouter, "_reasoning_required", set())
 
 
 def make_audio(path: Path, seconds: float = 7.0) -> Path:

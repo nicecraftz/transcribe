@@ -62,7 +62,8 @@ class Settings:
     make_notes: bool
     keep_audio: bool
     redo: Step | None = None  # --redo STEP (--force is --redo transcription)
-    jobs: int = 1  # chunks transcribed at the same time
+    jobs: int = 1  # chunks transcribed (and cleaned up) at the same time
+    cleanup_reasoning: bool = False  # leave the model's reasoning on for clean-up
     # The user's replacements for the system prompts (see prompts.load_overrides), by step
     prompt_overrides: dict[str, str] = field(default_factory=dict)
 
@@ -110,6 +111,7 @@ def fingerprints(s: Settings) -> dict[Step, dict[str, str | None]]:
         },
         Step.CLEANUP: {
             "model": s.llm_model,
+            "reasoning": "on" if s.cleanup_reasoning else "off",
             "prompt": _digest(
                 s.cleanup_system(),
                 prompts.correction_user("{text}", ""),
@@ -396,7 +398,7 @@ def _clean_up(
     def clean_up_chunk(i: int) -> str:
         def attempt() -> str:
             return _priced(costs, openrouter.correct(
-                client, s.llm_model, raw_parts[i], context[i], s.cleanup_system()
+                client, s.llm_model, raw_parts[i], context[i], s.cleanup_system(), s.cleanup_reasoning,
             ))
 
         cleaned = attempt()

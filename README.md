@@ -90,6 +90,7 @@ transcribe ~/Recordings --notes    # ...plus study notes
 | `--force` | redo everything, even for recordings that are already done (the same as `--redo transcription`) |
 | `--keep-audio` | keep the temporary audio chunks |
 | `--transcribe-model`, `--llm-model` | change the models (you can also set them in `.env`) |
+| `--cleanup-reasoning` | let the model reason during clean-up (or `CLEANUP_REASONING=on`). Off by default: see below |
 
 Supported formats: mp3, wav, m4a, aac, flac, ogg, opus, webm, aiff, amr, and video files
 (mp4, mov, mkv…), from which only the audio track is extracted.
@@ -117,6 +118,11 @@ If the clean-up returns much less text than it was given (under 75% for chunks o
 which usually means the model summarized instead of correcting, it's retried once. If it's still
 short, the longer result is kept and a warning names the chunk so you can check it.
 
+Clean-up asks the model to turn its reasoning off. For fixing punctuation and mis-heard words
+it isn't needed: on the default model it makes a call about 20× slower and 10–20× costlier, and the
+model starts rewriting instead of correcting. Notes keep the model's default. If a model can't turn
+reasoning off, clean-up uses its default instead.
+
 After each recording, and at the end of the run, `transcribe` prints what the API calls cost, as
 reported by OpenRouter. Cached steps make no calls, so they cost nothing. If a response carries
 no cost, the total is shown as a lower bound (`≥ $0.0123`) rather than a wrong figure.
@@ -130,7 +136,7 @@ one, only the affected step and the steps after it are redone, and the run says 
 | You change | Redone |
 | --- | --- |
 | `--transcribe-model`, `-l`, `-p`, `--chunk-minutes` | transcription, clean-up, notes |
-| `--llm-model`, or the clean-up prompt | clean-up, notes |
+| `--llm-model`, `--cleanup-reasoning`, or the clean-up prompt | clean-up, notes |
 | the notes prompt, or `--raw` while using `--notes` | notes |
 
 Output made by a version of `transcribe` without a manifest is trusted as it is the first time
