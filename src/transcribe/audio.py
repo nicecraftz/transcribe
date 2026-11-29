@@ -47,26 +47,31 @@ def duration_seconds(path: Path) -> float:
     return float(out) if out and out != "N/A" else 0.0
 
 
-def split_audio(path: Path, work_dir: Path, chunk_minutes: float) -> list[Path]:
-    """Convert to 16 kHz mono mp3 (~0.5 MB/min) and split into chunks.
+def split_audio(path: Path, chunk_dir: Path, chunk_minutes: float) -> list[Path]:
+    """Convert to 16 kHz mono mp3 (~0.5 MB/min) and split into chunks in `chunk_dir`.
 
     Chunks stay under OpenRouter's 25 MB multipart upload limit and under
     providers' 60 s request timeout.
-    """
-    work_dir.mkdir(parents=True, exist_ok=True)
-    existing = sorted(work_dir.glob("chunk_*.mp3"))
-    if existing:
-        return existing
 
+    The split is written to a temporary folder that is renamed to `chunk_dir` only once
+    ffmpeg has finished, so an existing `chunk_dir` always holds a complete split and an
+    interrupted one is redone from scratch.
+    """
+    if chunk_dir.is_dir():
+        return sorted(chunk_dir.glob("chunk_*.mp3"))
+
+    tmp_dir = chunk_dir.with_name(chunk_dir.name + ".tmp")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True)
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
          "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k",
          "-f", "segment", "-segment_time", str(int(chunk_minutes * 60)),
          "-reset_timestamps", "1",
-         str(work_dir / "chunk_%03d.mp3")],
+         str(tmp_dir / "chunk_%03d.mp3")],
         check=True,
     )
-    chunks = sorted(work_dir.glob("chunk_*.mp3"))
-    if not chunks:
+    if not any(tmp_dir.glob("chunk_*.mp3")):
         raise RuntimeError(f"ffmpeg produced no audio chunks for {path.name}")
-    return chunks
+    tmp_dir.rename(chunk_dir)
+    return sorted(chunk_dir.glob("chunk_*.mp3"))

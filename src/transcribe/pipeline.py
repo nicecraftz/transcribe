@@ -8,6 +8,7 @@ once without `--notes` and later add `--notes`: only the notes get generated.
 
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,11 +48,18 @@ class Settings:
         return rule
 
 
+def write_atomic(path: Path, text: str) -> None:
+    """Write via a temporary file and a rename, so `path` is either complete or absent."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _cached(path: Path, compute) -> str:
     if path.exists():
         return path.read_text(encoding="utf-8")
     text = compute()
-    path.write_text(text, encoding="utf-8")
+    write_atomic(path, text)
     return text
 
 
@@ -70,8 +78,10 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
         console.print(f"  [dim]transcription cached ({len(parts)} chunks)[/dim]")
         return parts
 
+    # Versions before the split became atomic used `audio/`, which may hold a partial split.
+    shutil.rmtree(work / "audio", ignore_errors=True)
     minutes = audio.duration_seconds(src) / 60
-    chunks = audio.split_audio(src, work / "audio", s.chunk_minutes)
+    chunks = audio.split_audio(src, work / "chunks", s.chunk_minutes)
     console.print(f"  duration {minutes:.1f} min → {len(chunks)} chunk(s)")
 
     parts = []
@@ -83,7 +93,7 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
         ))
     done.touch()
     if not s.keep_audio:
-        shutil.rmtree(work / "audio", ignore_errors=True)
+        shutil.rmtree(work / "chunks", ignore_errors=True)
     return parts
 
 
@@ -102,7 +112,7 @@ def process_recording(
     # 1. transcription
     raw_parts = _transcribe(client, src, work, s, console)
     raw_text = "\n\n".join(p for p in raw_parts if p)
-    (out_dir / "transcript_raw.md").write_text(f"# {src.stem}\n\n{raw_text}\n", encoding="utf-8")
+    write_atomic(out_dir / "transcript_raw.md", f"# {src.stem}\n\n{raw_text}\n")
 
     if not raw_text.strip():
         console.print("  [yellow]empty transcript: no speech detected[/yellow]")
@@ -124,12 +134,12 @@ def process_recording(
             corrected_parts.append(fixed)
             tail = fixed[-600:]
         text = "\n\n".join(corrected_parts)
-        (out_dir / "transcript.md").write_text(f"# {src.stem}\n\n{text}\n", encoding="utf-8")
+        write_atomic(out_dir / "transcript.md", f"# {src.stem}\n\n{text}\n")
 
     # 3. notes (opt-in)
     if s.make_notes:
         console.print("  [green]generating notes[/green]")
         notes = openrouter.make_notes(client, s.llm_model, text, src.name, s.language_rule)
-        (out_dir / "notes.md").write_text(notes + "\n", encoding="utf-8")
+        write_atomic(out_dir / "notes.md", notes + "\n")
 
     return out_dir
