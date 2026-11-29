@@ -14,6 +14,10 @@ _Avoid_: File, input, track
 A consecutive slice of a recording, sent to the transcription model on its own.
 _Avoid_: Part, piece, segment
 
+**Cut**:
+Where one chunk ends and the next begins, placed in the nearest silence before the target chunk length so no word is split.
+_Avoid_: Split point, boundary
+
 **Chunk offset**:
 Where a chunk starts within its recording, measured from the chunks' actual lengths rather than the nominal chunk length.
 _Avoid_: Chunk start, shift
@@ -31,6 +35,28 @@ _Avoid_: Correction, polishing
 **Notes**:
 Structured Markdown study notes generated from the transcript.
 _Avoid_: Summary
+
+**Prompt override**:
+A user's own system prompt for the clean-up or the notes, read from the config folder in place of the built-in one.
+_Avoid_: Custom template, prompt file (on its own)
+
+### Pipeline
+
+**Step**:
+One of the cached stages a recording goes through, in order: transcription, clean-up, notes. Redoing a step redoes every step after it.
+_Avoid_: Stage, phase, pass (except "clean-up pass")
+
+**Work folder**:
+The `.work/` folder inside a recording's output folder, holding each step's cached results so an interrupted run resumes without paying twice.
+_Avoid_: Temp folder, cache dir
+
+**Manifest**:
+`.work/manifest.json`: the fingerprint of the settings each step's cached result was made with. When a step's settings change, that step and the ones after it are redone.
+_Avoid_: Config, settings file
+
+**Run cost**:
+What a run's API calls cost, as reported by OpenRouter, per recording and in total; a lower bound when some response carried no cost.
+_Avoid_: Price, estimate
 
 ### Timing
 
