@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,7 +14,7 @@ from rich.console import Console
 
 from . import audio, openrouter
 from .costs import Costs
-from .pipeline import Settings, Step, output_folders, process_recording
+from .pipeline import Settings, Step, output_folders, plan_recording, process_recording
 
 DEFAULT_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2"
 DEFAULT_LLM_MODEL = "tencent/hy4-flash"
@@ -67,6 +69,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                         "(the same as --redo transcription)")
     p.add_argument("-j", "--jobs", type=int, default=_default_jobs(),
                    help=f"chunks transcribed at the same time (default: {DEFAULT_JOBS}, or TRANSCRIBE_JOBS)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="list what a run would do (recordings, durations, chunks, skips) "
+                        "without calling the API or writing anything")
     p.add_argument("--keep-audio", action="store_true",
                    help="don't delete the temporary audio chunks")
     args = p.parse_args(argv)
@@ -81,6 +86,47 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
+def _clock(seconds: float) -> str:
+    m, s = divmod(round(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _dry_run(
+    recordings: list[Path], folders: dict[Path, Path], src_dir: Path, settings: Settings, console: Console
+) -> None:
+    """Show what a run would do, using the same decisions as a real run. Calls no API, writes nothing."""
+    console.print(f"[bold]Dry run:[/bold] {len(recordings)} recording(s) in {src_dir}"
+                  " (nothing is sent or written)\n")
+    chunk_length = audio.chunk_seconds(settings.chunk_minutes)
+    to_process = to_skip = chunks_total = 0
+    seconds_total = 0.0
+    for rec in recordings:
+        rel = rec.relative_to(src_dir)
+        plan = plan_recording(folders[rec], settings)
+        try:
+            seconds = audio.duration_seconds(rec)
+        except (subprocess.CalledProcessError, ValueError):
+            console.print(f"  {rel}  [red]can't read duration[/red]")
+            continue
+        chunks = max(1, math.ceil(seconds / chunk_length)) if chunk_length > 0 else 1
+        seconds_total += seconds
+        if plan.skip:
+            to_skip += 1
+            status = "[dim]skip: already processed[/dim]"
+        else:
+            to_process += 1
+            chunks_total += chunks
+            status = "[green]process[/green]"
+            if plan.redo_from is not None and (folders[rec] / ".work").is_dir():
+                status = f"[yellow]redo from {plan.redo_from.label}[/yellow] ({plan.reason})"
+        console.print(f"  {rel}  {_clock(seconds)}  ~{chunks} chunk(s)  {status}")
+    console.print(
+        f"\n{len(recordings)} recording(s): {to_process} to process, {to_skip} to skip · "
+        f"{seconds_total / 60:.1f} min of audio · ~{chunks_total} chunk(s) to process"
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     # Already-set environment variables win, then ./.env, then the user config file.
     load_dotenv(find_dotenv(usecwd=True))
@@ -89,7 +135,7 @@ def main(argv: list[str] | None = None) -> None:
     console = Console()
 
     api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
+    if not api_key and not args.dry_run:
         sys.exit(
             "OPENROUTER_API_KEY is not set. Get a key at https://openrouter.ai/keys and either export it\n"
             f"or save it in {config_file()}:\n\n"
@@ -120,6 +166,9 @@ def main(argv: list[str] | None = None) -> None:
         keep_audio=args.keep_audio,
         jobs=args.jobs,
     )
+    if args.dry_run:
+        _dry_run(recordings, folders, src_dir, settings, console)
+        return
     client = openrouter.make_client(api_key)
 
     console.print(f"[bold]{len(recordings)} recording(s)[/bold] in {src_dir}")

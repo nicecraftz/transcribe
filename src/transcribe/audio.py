@@ -47,6 +47,11 @@ def duration_seconds(path: Path) -> float:
     return float(out) if out and out != "N/A" else 0.0
 
 
+def chunk_seconds(chunk_minutes: float) -> int:
+    """The chunk length ffmpeg is asked for, in whole seconds."""
+    return int(chunk_minutes * 60)
+
+
 def split_audio(path: Path, chunk_dir: Path, chunk_minutes: float) -> list[Path]:
     """Convert to 16 kHz mono mp3 (~0.5 MB/min) and split into chunks in `chunk_dir`.
 
@@ -66,7 +71,7 @@ def split_audio(path: Path, chunk_dir: Path, chunk_minutes: float) -> list[Path]
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
          "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k",
-         "-f", "segment", "-segment_time", str(int(chunk_minutes * 60)),
+         "-f", "segment", "-segment_time", str(chunk_seconds(chunk_minutes)),
          "-reset_timestamps", "1",
          str(tmp_dir / "chunk_%03d.mp3")],
         check=True,
