@@ -60,14 +60,15 @@ def test_empty_transcript_stops_before_clean_up(run, out):
     assert not (out / "transcript.md").exists()
 
 
-def test_cleanup_gets_the_end_of_the_previous_cleaned_chunk_as_context(run):
+def test_cleanup_gets_the_end_of_the_previous_raw_chunk_as_context(run):
     client = FakeClient()
 
-    assert run(client) == 0
+    assert run(client, "--jobs", "1") == 0
 
     first, second = client.of("cleanup")[:2]
     assert "previous chunk" not in first.user
-    assert "Cleaned: raw words of chunk 0" in second.user
+    assert '"…raw words of chunk 0"' in second.user
+    assert "Cleaned:" not in second.user
 
 
 def test_raw_skips_clean_up(run, out):
