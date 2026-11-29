@@ -102,7 +102,7 @@ Supported formats: mp3, wav, m4a, aac, flac, ogg, opus, webm, aiff, amr, and vid
 ├── transcript.md       # after the clean-up pass
 ├── transcript.srt      # subtitles, timed from the raw transcript's word timings
 ├── transcript.vtt      # the same subtitles in WebVTT
-├── notes.md            # structured notes (only with --notes)
+├── notes.md            # structured notes (only with --notes), citing where each point is, e.g. (12:34)
 └── .work/              # per-chunk cache
 ```
 

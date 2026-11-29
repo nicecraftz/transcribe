@@ -98,9 +98,11 @@ def correct(client: OpenAI, model: str, text: str, previous_tail: str, language_
     )
 
 
-def make_notes(client: OpenAI, model: str, text: str, title: str, language_rule: str) -> ChatResult:
-    return _chat(
-        client, model,
-        prompts.notes_system(language_rule),
-        prompts.notes_user(text, title),
-    )
+def make_notes(
+    client: OpenAI, model: str, text: str, title: str, language_rule: str, timestamps: bool = False
+) -> ChatResult:
+    """`timestamps`: the text carries [mm:ss] markers, and the notes should cite them."""
+    system = prompts.notes_system(language_rule)
+    if timestamps:
+        system += "\n" + prompts.NOTES_TIMESTAMPS
+    return _chat(client, model, system, prompts.notes_user(text, title))
