@@ -2,7 +2,8 @@
 
 A command-line tool that takes a folder of audio or video recordings and, for each one:
 
-1. converts and splits the audio into chunks with **ffmpeg** (16 kHz mono mp3, 10 minutes each);
+1. converts and splits the audio into chunks with **ffmpeg** (16 kHz mono mp3, up to 10 minutes each,
+   cut in a pause where there is one so no word is split in half);
 2. transcribes every chunk with **`microsoft/mai-transcribe-2`** via [OpenRouter](https://openrouter.ai);
 3. cleans up grammar, punctuation and mis-heard words with **`tencent/hy4-flash`**;
 4. *(optional, `--notes`)* generates structured study notes in Markdown with the same model.
