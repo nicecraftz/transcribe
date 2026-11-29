@@ -365,28 +365,60 @@ def _too_short(raw: str, cleaned: str) -> bool:
     return ratio is not None and ratio < MIN_CLEANUP_RATIO
 
 
-def _clean_up_chunk(
-    client: OpenAI, s: Settings, cache: Path, raw: str, tail: str, costs: Costs, console: Console,
-    recording: str, chunk: str,
-) -> str:
-    """Clean up one chunk; retry once if the result is suspiciously short, and warn if it stays short."""
-    if cache.exists():
-        cleaned = cache.read_text(encoding="utf-8")
-    else:
-        console.print(f"  [magenta]cleaning up[/magenta] {chunk}")
+CONTEXT_CHARS = 600  # how much of the previous chunk's raw text each clean-up call sees
 
+
+def _clean_up(
+    client: OpenAI, raw_parts: list[str], work: Path, s: Settings, console: Console, costs: Costs,
+    recording: str,
+) -> dict[int, str]:
+    """Clean up every non-empty chunk, up to `s.jobs` at a time, and return them by chunk index.
+
+    Each chunk's context is the end of the previous chunk's *raw* text, so no chunk waits for
+    another, and the result doesn't depend on how many jobs ran. A suspiciously short result
+    is retried once; one that stays short is kept, with a warning (repeated on cached runs).
+    """
+    indexes = [i for i, part in enumerate(raw_parts) if part]
+    context, previous = {}, ""
+    for i in indexes:
+        context[i] = previous[-CONTEXT_CHARS:]
+        previous = raw_parts[i]
+
+    def cache_file(i: int) -> Path:
+        return work / f"corrected_{i:03d}.txt"
+
+    todo = [i for i in indexes if not cache_file(i).exists()]
+    if not todo:
+        console.print(f"  [dim]clean-up cached ({len(indexes)} chunks)[/dim]")
+    elif len(todo) < len(indexes):
+        console.print(f"  [dim]{len(indexes) - len(todo)} chunk(s) already cleaned up[/dim]")
+
+    def clean_up_chunk(i: int) -> str:
         def attempt() -> str:
-            return _priced(costs, openrouter.correct(client, s.llm_model, raw, tail, s.cleanup_system()))
+            return _priced(costs, openrouter.correct(
+                client, s.llm_model, raw_parts[i], context[i], s.cleanup_system()
+            ))
 
         cleaned = attempt()
-        if _too_short(raw, cleaned):
+        if _too_short(raw_parts[i], cleaned):
             cleaned = max(cleaned, attempt(), key=lambda t: len(t.strip()))
-        write_atomic(cache, cleaned)
-    if _too_short(raw, cleaned):
-        console.print(
-            f"  [yellow]⚠ {recording} {chunk}: clean-up kept {cleanup_ratio(raw, cleaned):.0%} of the text "
-            "— check transcript.md[/yellow]"
-        )
+        write_atomic(cache_file(i), cleaned)
+        return cleaned
+
+    run_parallel(
+        [lambda i=i: clean_up_chunk(i) for i in todo],
+        s.jobs,
+        on_done=lambda n: console.print(
+            f"  [magenta]cleaned up[/magenta] chunk {todo[n] + 1}/{len(raw_parts)}"
+        ),
+    )
+    cleaned = {i: cache_file(i).read_text(encoding="utf-8") for i in indexes}
+    for i in indexes:
+        if _too_short(raw_parts[i], cleaned[i]):
+            console.print(
+                f"  [yellow]⚠ {recording} chunk {i + 1}/{len(raw_parts)}: clean-up kept "
+                f"{cleanup_ratio(raw_parts[i], cleaned[i]):.0%} of the text — check transcript.md[/yellow]"
+            )
     return cleaned
 
 
@@ -428,23 +460,12 @@ def process_recording(
         console.print("  [yellow]empty transcript: no speech detected[/yellow]")
         return out_dir
 
-    # 2. clean-up, one chunk at a time with a bit of context from the previous one
+    # 2. clean-up, chunks in parallel, each with the end of the previous raw chunk as context
     text = raw_text
     cleaned_by_chunk: dict[int, str] = {}
     if not s.raw_only:
-        corrected_parts = []
-        tail = ""
-        for i, part in enumerate(raw_parts):
-            if not part:
-                continue
-            fixed = _clean_up_chunk(
-                client, s, work / f"corrected_{i:03d}.txt", part, tail, costs, console,
-                recording=src.stem, chunk=f"chunk {i + 1}/{len(raw_parts)}",
-            )
-            corrected_parts.append(fixed)
-            cleaned_by_chunk[i] = fixed
-            tail = fixed[-600:]
-        text = "\n\n".join(corrected_parts)
+        cleaned_by_chunk = _clean_up(client, raw_parts, work, s, console, costs, recording=src.stem)
+        text = "\n\n".join(cleaned_by_chunk[i] for i in sorted(cleaned_by_chunk))
         write_atomic(out_dir / "transcript.md", f"# {src.stem}\n\n{text}\n")
 
     # 3. notes (opt-in)

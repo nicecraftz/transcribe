@@ -62,7 +62,7 @@ Rules:
 def correction_user(text: str, previous_tail: str) -> str:
     if previous_tail:
         return (
-            "Context (end of the previous chunk, already corrected — do NOT repeat it):\n"
+            "Context (end of the previous chunk, uncorrected — for context only, do NOT repeat or correct it):\n"
             f'"…{previous_tail}"\n\n'
             f"Chunk to correct:\n{text}"
         )
