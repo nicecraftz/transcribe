@@ -113,6 +113,10 @@ Each chunk is saved to `.work/` as soon as it's done. If the command is interrup
 network), run it again and it resumes where it stopped without paying for the transcription twice.
 Recordings that are already done are skipped.
 
+If the clean-up returns much less text than it was given (under 75% for chunks of 500+ characters),
+which usually means the model summarized instead of correcting, it's retried once. If it's still
+short, the longer result is kept and a warning names the chunk so you can check it.
+
 After each recording, and at the end of the run, `transcribe` prints what the API calls cost, as
 reported by OpenRouter. Cached steps make no calls, so they cost nothing. If a response carries
 no cost, the total is shown as a lower bound (`≥ $0.0123`) rather than a wrong figure.

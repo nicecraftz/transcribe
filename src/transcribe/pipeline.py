@@ -317,6 +317,50 @@ def _priced(costs: Costs, result: openrouter.ChatResult) -> str:
     return result.text
 
 
+# Clean-up should only correct the text. Removing fillers and false starts shrinks it a
+# little; much more than that means the model summarized or cut content.
+MIN_CLEANUP_RATIO = 0.75
+MIN_CHECKED_CHARS = 500  # below this, the ratio says nothing
+
+
+def cleanup_ratio(raw: str, cleaned: str) -> float | None:
+    """Length of the cleaned chunk relative to the raw chunk, or None if the chunk is too short to judge."""
+    raw_len = len(raw.strip())
+    if raw_len < MIN_CHECKED_CHARS:
+        return None
+    return len(cleaned.strip()) / raw_len
+
+
+def _too_short(raw: str, cleaned: str) -> bool:
+    ratio = cleanup_ratio(raw, cleaned)
+    return ratio is not None and ratio < MIN_CLEANUP_RATIO
+
+
+def _clean_up_chunk(
+    client: OpenAI, s: Settings, cache: Path, raw: str, tail: str, costs: Costs, console: Console,
+    recording: str, chunk: str,
+) -> str:
+    """Clean up one chunk; retry once if the result is suspiciously short, and warn if it stays short."""
+    if cache.exists():
+        cleaned = cache.read_text(encoding="utf-8")
+    else:
+        console.print(f"  [magenta]cleaning up[/magenta] {chunk}")
+
+        def attempt() -> str:
+            return _priced(costs, openrouter.correct(client, s.llm_model, raw, tail, s.language_rule))
+
+        cleaned = attempt()
+        if _too_short(raw, cleaned):
+            cleaned = max(cleaned, attempt(), key=lambda t: len(t.strip()))
+        write_atomic(cache, cleaned)
+    if _too_short(raw, cleaned):
+        console.print(
+            f"  [yellow]⚠ {recording} {chunk}: clean-up kept {cleanup_ratio(raw, cleaned):.0%} of the text "
+            "— check transcript.md[/yellow]"
+        )
+    return cleaned
+
+
 def process_recording(
     client: OpenAI, src: Path, out_dir: Path, s: Settings, console: Console, costs: Costs | None = None
 ) -> Path:
@@ -363,12 +407,9 @@ def process_recording(
         for i, part in enumerate(raw_parts):
             if not part:
                 continue
-            console.print(f"  [magenta]cleaning up[/magenta] chunk {i + 1}/{len(raw_parts)}")
-            fixed = _cached(
-                work / f"corrected_{i:03d}.txt",
-                lambda p=part, t=tail: _priced(
-                    costs, openrouter.correct(client, s.llm_model, p, t, s.language_rule)
-                ),
+            fixed = _clean_up_chunk(
+                client, s, work / f"corrected_{i:03d}.txt", part, tail, costs, console,
+                recording=src.stem, chunk=f"chunk {i + 1}/{len(raw_parts)}",
             )
             corrected_parts.append(fixed)
             tail = fixed[-600:]
