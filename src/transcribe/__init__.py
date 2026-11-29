@@ -15,6 +15,17 @@ from .pipeline import Settings, Step, output_folders, process_recording
 
 DEFAULT_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2"
 DEFAULT_LLM_MODEL = "tencent/hy4-flash"
+DEFAULT_JOBS = 4
+
+
+def _default_jobs() -> int | None:
+    value = os.getenv("TRANSCRIBE_JOBS")
+    if value is None:
+        return DEFAULT_JOBS
+    try:
+        return int(value)
+    except ValueError:
+        return None  # reported as an error after parsing
 
 
 def config_file() -> Path:
@@ -53,9 +64,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--force", action="store_true",
                    help="redo everything, even for recordings that are already done "
                         "(the same as --redo transcription)")
+    p.add_argument("-j", "--jobs", type=int, default=_default_jobs(),
+                   help=f"chunks transcribed at the same time (default: {DEFAULT_JOBS}, or TRANSCRIBE_JOBS)")
     p.add_argument("--keep-audio", action="store_true",
                    help="don't delete the temporary audio chunks")
     args = p.parse_args(argv)
+    if args.jobs is None or args.jobs < 1:
+        p.error("--jobs (or TRANSCRIBE_JOBS) must be a whole number of at least 1")
     if args.redo and args.force:
         p.error("--redo and --force can't be used together (--force is --redo transcription)")
     if args.redo == Step.CLEANUP.key and args.raw:
@@ -102,6 +117,7 @@ def main(argv: list[str] | None = None) -> None:
         make_notes=args.notes,
         redo=Step.TRANSCRIPTION if args.force else Step[args.redo.upper()] if args.redo else None,
         keep_audio=args.keep_audio,
+        jobs=args.jobs,
     )
     client = openrouter.make_client(api_key)
 

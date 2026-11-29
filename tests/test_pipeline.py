@@ -6,7 +6,7 @@ def test_fresh_run_transcribes_cleans_and_writes_outputs(run, out):
 
     assert run(client) == 0
 
-    assert client.chunks_transcribed() == [0, 1, 2]
+    assert sorted(client.chunks_transcribed()) == [0, 1, 2]
     assert len(client.of("cleanup")) == 3
     assert client.of("notes") == []
     raw = (out / "transcript_raw.md").read_text()
@@ -19,13 +19,13 @@ def test_fresh_run_transcribes_cleans_and_writes_outputs(run, out):
 
 def test_resumed_run_does_not_transcribe_finished_chunks_again(run, out):
     failing = FakeClient(transcript=fail_on({1}))
-    assert run(failing) == 1
+    assert run(failing, "--jobs", "1") == 1
     assert failing.chunks_transcribed() == [0, 1]
 
     client = FakeClient()
     assert run(client) == 0
 
-    assert client.chunks_transcribed() == [1, 2]
+    assert sorted(client.chunks_transcribed()) == [1, 2]
     assert "raw words of chunk 0" in (out / "transcript_raw.md").read_text()
 
 

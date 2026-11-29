@@ -24,6 +24,7 @@ from openai import OpenAI
 from rich.console import Console
 
 from . import audio, openrouter, prompts
+from .parallel import run_parallel
 
 LANGUAGE_NAMES = {
     "ar": "Arabic", "de": "German", "en": "English", "es": "Spanish", "fr": "French",
@@ -60,6 +61,7 @@ class Settings:
     make_notes: bool
     keep_audio: bool
     redo: Step | None = None  # --redo STEP (--force is --redo transcription)
+    jobs: int = 1  # chunks transcribed at the same time
 
     @property
     def language_rule(self) -> str:
@@ -234,13 +236,24 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
     chunks = audio.split_audio(src, work / "chunks", s.chunk_minutes)
     console.print(f"  duration {minutes:.1f} min → {len(chunks)} chunk(s)")
 
-    parts = []
-    for i, chunk in enumerate(chunks):
-        console.print(f"  [cyan]transcribing[/cyan] chunk {i + 1}/{len(chunks)}")
-        parts.append(_cached(
-            work / f"raw_{i:03d}.txt",
-            lambda c=chunk: openrouter.transcribe(client, c, s.transcribe_model, s.language, s.prompt),
-        ))
+    def cache_file(i: int) -> Path:
+        return work / f"raw_{i:03d}.txt"
+
+    todo = [i for i in range(len(chunks)) if not cache_file(i).exists()]
+    if len(todo) < len(chunks):
+        console.print(f"  [dim]{len(chunks) - len(todo)} chunk(s) already transcribed[/dim]")
+
+    def transcribe_chunk(i: int) -> str:
+        text = openrouter.transcribe(client, chunks[i], s.transcribe_model, s.language, s.prompt)
+        write_atomic(cache_file(i), text)
+        return text
+
+    run_parallel(
+        [lambda i=i: transcribe_chunk(i) for i in todo],
+        s.jobs,
+        on_done=lambda n: console.print(f"  [cyan]transcribed[/cyan] chunk {todo[n] + 1}/{len(chunks)}"),
+    )
+    parts = [cache_file(i).read_text(encoding="utf-8") for i in range(len(chunks))]
     done.touch()
     if not s.keep_audio:
         shutil.rmtree(work / "chunks", ignore_errors=True)
