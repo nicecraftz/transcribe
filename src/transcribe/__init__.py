@@ -11,7 +11,7 @@ from dotenv import find_dotenv, load_dotenv
 from rich.console import Console
 
 from . import audio, openrouter
-from .pipeline import Settings, output_folders, process_recording
+from .pipeline import Settings, Step, output_folders, process_recording
 
 DEFAULT_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2"
 DEFAULT_LLM_MODEL = "tencent/hy4-flash"
@@ -47,10 +47,22 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help=f"speech-to-text model (default: {DEFAULT_TRANSCRIBE_MODEL})")
     p.add_argument("--llm-model", default=os.getenv("LLM_MODEL", DEFAULT_LLM_MODEL),
                    help=f"model for clean-up and notes (default: {DEFAULT_LLM_MODEL})")
-    p.add_argument("--force", action="store_true", help="reprocess files that are already done")
+    p.add_argument("--redo", choices=[step.key for step in Step], metavar="STEP",
+                   help="redo STEP and the steps after it for every recording, keeping earlier steps "
+                        "cached: transcription, cleanup or notes")
+    p.add_argument("--force", action="store_true",
+                   help="redo everything, even for recordings that are already done "
+                        "(the same as --redo transcription)")
     p.add_argument("--keep-audio", action="store_true",
                    help="don't delete the temporary audio chunks")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.redo and args.force:
+        p.error("--redo and --force can't be used together (--force is --redo transcription)")
+    if args.redo == Step.CLEANUP.key and args.raw:
+        p.error("--redo cleanup has nothing to redo with --raw, which skips the clean-up")
+    if args.redo == Step.NOTES.key and not args.notes:
+        p.error("--redo notes needs --notes")
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -88,7 +100,7 @@ def main(argv: list[str] | None = None) -> None:
         chunk_minutes=args.chunk_minutes,
         raw_only=args.raw,
         make_notes=args.notes,
-        force=args.force,
+        redo=Step.TRANSCRIPTION if args.force else Step[args.redo.upper()] if args.redo else None,
         keep_audio=args.keep_audio,
     )
     client = openrouter.make_client(api_key)
@@ -106,7 +118,11 @@ def main(argv: list[str] | None = None) -> None:
             out = process_recording(client, rec, folders[rec], settings, console)
             console.print(f"  [green]✓[/green] {out}\n")
         except KeyboardInterrupt:
-            console.print("\n[yellow]Interrupted. Run the same command again to resume.[/yellow]")
+            if settings.redo is not None:
+                console.print("\n[yellow]Interrupted. To resume, run the same command again "
+                              "without --redo/--force (with it, finished work would be redone).[/yellow]")
+            else:
+                console.print("\n[yellow]Interrupted. Run the same command again to resume.[/yellow]")
             sys.exit(130)
         except Exception as e:  # one broken file shouldn't stop the others
             console.print(f"  [red]✗ error:[/red] {e}\n")
