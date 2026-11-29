@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 from . import prompts
 from .subtitles import WordTiming
@@ -78,21 +78,53 @@ def transcribe(
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
-def _chat(client: OpenAI, model: str, system: str, user: str) -> ChatResult:
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        temperature=0.2,
-    )
+REASONING_OFF = {"reasoning": {"enabled": False}}
+
+# Models that refused to have reasoning turned off in this run, so later calls don't try again.
+_reasoning_required: set[str] = set()
+
+
+def _reasoning_is_mandatory(error: BadRequestError) -> bool:
+    message = str(error).lower()
+    return "reasoning" in message and ("mandatory" in message or "cannot be disabled" in message)
+
+
+def _chat(client: OpenAI, model: str, system: str, user: str, reasoning: bool = True) -> ChatResult:
+    """`reasoning=False` asks OpenRouter to turn the model's reasoning off; models that can't are
+    called again with their default."""
+    def create(extra_body: dict | None):
+        return client.chat.completions.create(
+            model=model,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature=0.2,
+            extra_body=extra_body,
+        )
+
+    if reasoning or model in _reasoning_required:
+        resp = create(None)
+    else:
+        try:
+            resp = create(REASONING_OFF)
+        except BadRequestError as e:
+            if not _reasoning_is_mandatory(e):
+                raise
+            _reasoning_required.add(model)
+            resp = create(None)
     if not resp.choices:
         raise RuntimeError(f"Empty response from model {model}")
     content = resp.choices[0].message.content or ""
     return ChatResult(_THINK_RE.sub("", content).strip(), _cost(resp))
 
 
-def correct(client: OpenAI, model: str, text: str, previous_tail: str, system: str) -> ChatResult:
-    """`system`: the clean-up system prompt, built-in or the user's (see `Settings.cleanup_system`)."""
-    return _chat(client, model, system, prompts.correction_user(text, previous_tail))
+def correct(
+    client: OpenAI, model: str, text: str, previous_tail: str, system: str, reasoning: bool = False
+) -> ChatResult:
+    """`system`: the clean-up system prompt, built-in or the user's (see `Settings.cleanup_system`).
+
+    `reasoning`: leave the model's reasoning on. Off by default: for clean-up it is many times slower
+    and costlier, and makes the model rewrite more than it should.
+    """
+    return _chat(client, model, system, prompts.correction_user(text, previous_tail), reasoning)
 
 
 def make_notes(

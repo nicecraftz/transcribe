@@ -31,6 +31,10 @@ def _default_jobs() -> int | None:
         return None  # reported as an error after parsing
 
 
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def config_dir() -> Path:
     """User-level config folder: $XDG_CONFIG_HOME/transcribe (default ~/.config/transcribe)."""
     base = os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config"
@@ -70,6 +74,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help=f"speech-to-text model (default: {DEFAULT_TRANSCRIBE_MODEL})")
     p.add_argument("--llm-model", default=os.getenv("LLM_MODEL", DEFAULT_LLM_MODEL),
                    help=f"model for clean-up and notes (default: {DEFAULT_LLM_MODEL})")
+    p.add_argument("--cleanup-reasoning", action="store_true", default=_env_flag("CLEANUP_REASONING"),
+                   help="leave the model's reasoning on for clean-up (default: off, which is much "
+                        "faster and cheaper; or CLEANUP_REASONING=on)")
     p.add_argument("--redo", choices=[step.key for step in Step], metavar="STEP",
                    help="redo STEP and the steps after it for every recording, keeping earlier steps "
                         "cached: transcription, cleanup or notes")
@@ -180,6 +187,7 @@ def main(argv: list[str] | None = None) -> None:
         redo=Step.TRANSCRIPTION if args.force else Step[args.redo.upper()] if args.redo else None,
         keep_audio=args.keep_audio,
         jobs=args.jobs,
+        cleanup_reasoning=args.cleanup_reasoning,
         prompt_overrides=overrides,
     )
     if args.dry_run:

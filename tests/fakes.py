@@ -13,6 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2 as httpx
+import openai
+
 DEFAULT_COSTS = {"transcription": 0.001, "cleanup": 0.0002, "notes": 0.0005}
 
 
@@ -60,6 +63,7 @@ class FakeClient:
     cleanup: Callable[[str], str] = default_cleanup
     notes: Callable[[str], str] = default_notes
     word_timings: bool = True  # False: the model returns text only, like one without word timings
+    reasoning_mandatory: bool = False  # True: refuses requests that turn reasoning off, like OpenRouter does
     # USD reported in `usage.cost` for each kind of call; None leaves the cost out of the response
     costs: dict[str, float | None] = field(default_factory=lambda: dict(DEFAULT_COSTS))
     calls: list[Call] = field(default_factory=list)
@@ -95,6 +99,12 @@ class FakeClient:
         is_cleanup = "Chunk to correct:\n" in user  # the user message isn't overridable
         kind = "cleanup" if is_cleanup else "notes"
         self.calls.append(Call(kind, model, kwargs, system=system, user=user))
+        if self.reasoning_mandatory and reasoning_off(self.calls[-1]):
+            request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+            raise openai.BadRequestError(
+                "Error code: 400 - Reasoning is mandatory for this endpoint and cannot be disabled.",
+                response=httpx.Response(400, request=request), body=None,
+            )
         if is_cleanup:
             chunk_text = user.split("Chunk to correct:\n", 1)[1]
             content = self.cleanup(chunk_text)
@@ -103,6 +113,10 @@ class FakeClient:
         return SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=self._usage(kind)
         )
+
+
+def reasoning_off(call: Call) -> bool:
+    return (call.kwargs.get("extra_body") or {}).get("reasoning") == {"enabled": False}
 
 
 def fail_on(indexes: set[int], then: Callable[[int], str] = default_transcript) -> Callable[[int], str]:
