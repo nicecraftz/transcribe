@@ -28,6 +28,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("COLUMNS", "200")  # rich wraps output at 80 columns when it isn't a terminal
     for var in ("TRANSCRIBE_MODEL", "LLM_MODEL", "TRANSCRIBE_LANGUAGE"):
         monkeypatch.delenv(var, raising=False)
 
