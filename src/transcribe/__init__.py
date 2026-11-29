@@ -11,6 +11,7 @@ from dotenv import find_dotenv, load_dotenv
 from rich.console import Console
 
 from . import audio, openrouter
+from .costs import Costs
 from .pipeline import Settings, Step, output_folders, process_recording
 
 DEFAULT_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2"
@@ -127,11 +128,15 @@ def main(argv: list[str] | None = None) -> None:
     console.print(f"output: {out_root}\n")
 
     failed = []
+    total = Costs()
     for n, rec in enumerate(recordings, 1):
         rel = rec.relative_to(src_dir)
         console.print(f"[bold]({n}/{len(recordings)}) {rel}[/bold]")
+        costs = Costs()
         try:
-            out = process_recording(client, rec, folders[rec], settings, console)
+            out = process_recording(client, rec, folders[rec], settings, console, costs)
+            if costs.calls:
+                console.print(f"  cost {costs.describe()}")
             console.print(f"  [green]✓[/green] {out}\n")
         except KeyboardInterrupt:
             if settings.redo is not None:
@@ -141,8 +146,14 @@ def main(argv: list[str] | None = None) -> None:
                 console.print("\n[yellow]Interrupted. Run the same command again to resume.[/yellow]")
             sys.exit(130)
         except Exception as e:  # one broken file shouldn't stop the others
+            if costs.calls:
+                console.print(f"  cost {costs.describe()}")
             console.print(f"  [red]✗ error:[/red] {e}\n")
             failed.append(rel)
+        finally:
+            total.add_all(costs)  # calls made before a failure were still billed
+
+    console.print(f"total cost {total.describe()}")
 
     if failed:
         console.print(f"[red]{len(failed)} file(s) failed:[/red] " + ", ".join(map(str, failed)))

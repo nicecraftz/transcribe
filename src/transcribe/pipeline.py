@@ -24,6 +24,7 @@ from openai import OpenAI
 from rich.console import Console
 
 from . import audio, openrouter, prompts, subtitles
+from .costs import Costs
 from .parallel import run_parallel
 
 LANGUAGE_NAMES = {
@@ -223,7 +224,9 @@ def _cached(path: Path, compute) -> str:
     return text
 
 
-def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Console) -> list[str]:
+def _transcribe(
+    client: OpenAI, src: Path, work: Path, s: Settings, console: Console, costs: Costs
+) -> list[str]:
     done = work / "transcription.done"
     if done.exists():
         parts = [p.read_text(encoding="utf-8") for p in sorted(work.glob("raw_*.txt"))]
@@ -248,6 +251,7 @@ def _transcribe(client: OpenAI, src: Path, work: Path, s: Settings, console: Con
 
     def transcribe_chunk(i: int) -> str:
         result = openrouter.transcribe(client, chunks[i], s.transcribe_model, s.language, s.prompt)
+        costs.add(result.cost)
         if result.words is not None:
             # Written before the text: a chunk counts as cached once its text exists.
             words = [w.shifted(offsets[i]).to_json() for w in result.words]
@@ -308,9 +312,16 @@ def _redo_message(plan: Plan, s: Settings) -> str:
     return f"  [yellow]{plan.reason}: redoing {listed}[/yellow]"
 
 
+def _priced(costs: Costs, result: openrouter.ChatResult) -> str:
+    costs.add(result.cost)
+    return result.text
+
+
 def process_recording(
-    client: OpenAI, src: Path, out_dir: Path, s: Settings, console: Console
+    client: OpenAI, src: Path, out_dir: Path, s: Settings, console: Console, costs: Costs | None = None
 ) -> Path:
+    """Process one recording. The cost of every API call made is added to `costs`."""
+    costs = costs if costs is not None else Costs()
     plan = plan_recording(out_dir, s)
     work = out_dir / ".work"
     if plan.skip:
@@ -335,7 +346,7 @@ def process_recording(
     _write_manifest(work, manifest)
 
     # 1. transcription
-    raw_parts = _transcribe(client, src, work, s, console)
+    raw_parts = _transcribe(client, src, work, s, console, costs)
     raw_text = "\n\n".join(p for p in raw_parts if p)
     write_atomic(out_dir / "transcript_raw.md", f"# {src.stem}\n\n{raw_text}\n")
     _write_subtitles(work, out_dir, raw_parts, console)
@@ -355,7 +366,9 @@ def process_recording(
             console.print(f"  [magenta]cleaning up[/magenta] chunk {i + 1}/{len(raw_parts)}")
             fixed = _cached(
                 work / f"corrected_{i:03d}.txt",
-                lambda p=part, t=tail: openrouter.correct(client, s.llm_model, p, t, s.language_rule),
+                lambda p=part, t=tail: _priced(
+                    costs, openrouter.correct(client, s.llm_model, p, t, s.language_rule)
+                ),
             )
             corrected_parts.append(fixed)
             tail = fixed[-600:]
@@ -369,7 +382,9 @@ def process_recording(
             console.print("  [green]generating notes[/green]")
         notes = _cached(
             notes_cache,
-            lambda: openrouter.make_notes(client, s.llm_model, text, src.name, s.language_rule),
+            lambda: _priced(
+                costs, openrouter.make_notes(client, s.llm_model, text, src.name, s.language_rule)
+            ),
         )
         write_atomic(out_dir / "notes.md", notes + "\n")
 
