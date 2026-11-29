@@ -48,6 +48,36 @@ class Settings:
         return rule
 
 
+def output_folders(recordings: list[Path], src_dir: Path, out_root: Path) -> dict[Path, Path]:
+    """Map each recording to its own output folder.
+
+    A recording's folder is named after the file without its extension (`lesson.mp3` →
+    `lesson/`). When several recordings in the same folder share that name (`lesson.mp3`
+    and `lesson.mp4`), each of them keeps its extension instead (`lesson.mp3/`,
+    `lesson.mp4/`), so they never share an output or a cache. Names are compared ignoring
+    case, because the default filesystems on macOS and Windows do.
+    """
+    def key(rec: Path, name: str) -> tuple[Path, str]:
+        return rec.relative_to(src_dir).parent, name.casefold()
+
+    stems: dict[tuple[Path, str], int] = {}
+    for rec in recordings:
+        stems[key(rec, rec.stem)] = stems.get(key(rec, rec.stem), 0) + 1
+
+    folders: dict[Path, Path] = {}
+    taken: dict[tuple[Path, str], Path] = {}
+    for rec in recordings:
+        name = rec.name if stems[key(rec, rec.stem)] > 1 else rec.stem
+        if (other := taken.get(key(rec, name))) is not None:
+            raise SystemExit(
+                f"{other.relative_to(src_dir)} and {rec.relative_to(src_dir)} would share the output "
+                f"folder '{name}'. Rename one of them."
+            )
+        taken[key(rec, name)] = rec
+        folders[rec] = out_root / rec.relative_to(src_dir).parent / name
+    return folders
+
+
 def write_atomic(path: Path, text: str) -> None:
     """Write via a temporary file and a rename, so `path` is either complete or absent."""
     tmp = path.with_name(path.name + ".tmp")
