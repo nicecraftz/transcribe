@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 CLEANUP_MARKER = "You proofread"
+DEFAULT_COSTS = {"transcription": 0.001, "cleanup": 0.0002, "notes": 0.0005}
 
 
 def chunk_index(path: str | Path) -> int:
@@ -60,6 +61,8 @@ class FakeClient:
     cleanup: Callable[[str], str] = default_cleanup
     notes: Callable[[str], str] = default_notes
     word_timings: bool = True  # False: the model returns text only, like one without word timings
+    # USD reported in `usage.cost` for each kind of call; None leaves the cost out of the response
+    costs: dict[str, float | None] = field(default_factory=lambda: dict(DEFAULT_COSTS))
     calls: list[Call] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -79,9 +82,14 @@ class FakeClient:
         file.read()  # like the SDK, consume the upload
         self.calls.append(Call("transcription", model, kwargs, chunk=index))
         text = self.transcript(index)
+        usage = self._usage("transcription")
         if not self.word_timings:
-            return SimpleNamespace(text=text)
-        return SimpleNamespace(text=text, words=fake_words(text))
+            return SimpleNamespace(text=text, usage=usage)
+        return SimpleNamespace(text=text, words=fake_words(text), usage=usage)
+
+    def _usage(self, kind: str) -> SimpleNamespace:
+        cost = self.costs.get(kind)
+        return SimpleNamespace(seconds=3) if cost is None else SimpleNamespace(seconds=3, cost=cost)
 
     def _chat(self, *, model: str, messages: list[dict], **kwargs):
         system, user = messages[0]["content"], messages[1]["content"]
@@ -93,7 +101,9 @@ class FakeClient:
             content = self.cleanup(chunk_text)
         else:
             content = self.notes(user)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=self._usage(kind)
+        )
 
 
 def fail_on(indexes: set[int], then: Callable[[int], str] = default_transcript) -> Callable[[int], str]:

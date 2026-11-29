@@ -28,10 +28,28 @@ def make_client(api_key: str) -> OpenAI:
 class Transcription:
     text: str
     words: list[WordTiming] | None  # relative to the uploaded file; None if the model gave none
+    cost: float | None = None  # USD, as reported by OpenRouter; None if not reported
+
+
+@dataclass
+class ChatResult:
+    text: str
+    cost: float | None = None
 
 
 def _field(obj, name: str):
+    if obj is None:
+        return None
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _cost(response) -> float | None:
+    """OpenRouter adds `usage.cost` (USD) to responses; the SDK keeps it as an undeclared extra field."""
+    cost = _field(_field(response, "usage"), "cost")
+    try:
+        return None if cost is None else float(cost)
+    except (TypeError, ValueError):
+        return None
 
 
 def transcribe(
@@ -49,19 +67,18 @@ def transcribe(
     if isinstance(result, str):
         return Transcription(result.strip(), None)
     words = _field(result, "words")
-    return Transcription(
-        (_field(result, "text") or "").strip(),
-        None if words is None else [
+    if words is not None:
+        words = [
             WordTiming(str(_field(w, "word")), float(_field(w, "start")), float(_field(w, "end")))
             for w in words
-        ],
-    )
+        ]
+    return Transcription((_field(result, "text") or "").strip(), words, _cost(result))
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
-def _chat(client: OpenAI, model: str, system: str, user: str) -> str:
+def _chat(client: OpenAI, model: str, system: str, user: str) -> ChatResult:
     resp = client.chat.completions.create(
         model=model,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -70,10 +87,10 @@ def _chat(client: OpenAI, model: str, system: str, user: str) -> str:
     if not resp.choices:
         raise RuntimeError(f"Empty response from model {model}")
     content = resp.choices[0].message.content or ""
-    return _THINK_RE.sub("", content).strip()
+    return ChatResult(_THINK_RE.sub("", content).strip(), _cost(resp))
 
 
-def correct(client: OpenAI, model: str, text: str, previous_tail: str, language_rule: str) -> str:
+def correct(client: OpenAI, model: str, text: str, previous_tail: str, language_rule: str) -> ChatResult:
     return _chat(
         client, model,
         prompts.correction_system(language_rule),
@@ -81,7 +98,7 @@ def correct(client: OpenAI, model: str, text: str, previous_tail: str, language_
     )
 
 
-def make_notes(client: OpenAI, model: str, text: str, title: str, language_rule: str) -> str:
+def make_notes(client: OpenAI, model: str, text: str, title: str, language_rule: str) -> ChatResult:
     return _chat(
         client, model,
         prompts.notes_system(language_rule),

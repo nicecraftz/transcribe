@@ -111,6 +111,10 @@ Each chunk is saved to `.work/` as soon as it's done. If the command is interrup
 network), run it again and it resumes where it stopped without paying for the transcription twice.
 Recordings that are already done are skipped.
 
+After each recording, and at the end of the run, `transcribe` prints what the API calls cost, as
+reported by OpenRouter. Cached steps make no calls, so they cost nothing. If a response carries
+no cost, the total is shown as a lower bound (`≥ $0.0123`) rather than a wrong figure.
+
 The cache also makes `--notes` something you can add later: run `transcribe folder/` first, and
 when you run `transcribe folder/ --notes` only the notes get generated, from the cached transcripts.
 
