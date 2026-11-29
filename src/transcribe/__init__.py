@@ -11,7 +11,7 @@ from dotenv import find_dotenv, load_dotenv
 from rich.console import Console
 
 from . import audio, openrouter
-from .pipeline import Settings, process_recording
+from .pipeline import Settings, output_folders, process_recording
 
 DEFAULT_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2"
 DEFAULT_LLM_MODEL = "tencent/hy4-flash"
@@ -78,6 +78,7 @@ def main(argv: list[str] | None = None) -> None:
     recordings = audio.find_recordings(src_dir, args.recursive, exclude=out_root)
     if not recordings:
         sys.exit(f"No recordings found in {src_dir}")
+    folders = output_folders(recordings, src_dir, out_root)
 
     settings = Settings(
         transcribe_model=args.transcribe_model,
@@ -102,7 +103,7 @@ def main(argv: list[str] | None = None) -> None:
         rel = rec.relative_to(src_dir)
         console.print(f"[bold]({n}/{len(recordings)}) {rel}[/bold]")
         try:
-            out = process_recording(client, rec, out_root / rel.parent / rec.stem, settings, console)
+            out = process_recording(client, rec, folders[rec], settings, console)
             console.print(f"  [green]✓[/green] {out}\n")
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted. Run the same command again to resume.[/yellow]")

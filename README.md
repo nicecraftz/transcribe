@@ -100,6 +100,9 @@ Supported formats: mp3, wav, m4a, aac, flac, ogg, opus, webm, aiff, amr, and vid
 └── .work/              # per-chunk cache
 ```
 
+If two recordings in the same folder share a name (`lesson.mp3` and `lesson.mp4`), each one's
+output folder keeps its extension (`lesson.mp3/`, `lesson.mp4/`) so they never mix.
+
 Each chunk is saved to `.work/` as soon as it's done. If the command is interrupted (rate limit,
 network), run it again and it resumes where it stopped without paying for the transcription twice.
 Recordings that are already done are skipped.
