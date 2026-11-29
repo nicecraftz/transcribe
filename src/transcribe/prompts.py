@@ -57,5 +57,13 @@ Rules:
 - Reply ONLY with the Markdown notes."""
 
 
+NOTES_TIMESTAMPS = """
+The transcript is marked with timestamps such as [12:34] or [1:02:05] at the start of its paragraphs:
+the position in the recording where that paragraph starts.
+End every bullet point under Topics and Follow-ups with the time its content comes from, written in
+parentheses, e.g. (12:34): use the closest marker before that content. Use only times that appear in
+the transcript, and never put a time in a heading."""
+
+
 def notes_user(text: str, title: str) -> str:
     return f"Recording file: {title}\n\nTranscript:\n{text}"

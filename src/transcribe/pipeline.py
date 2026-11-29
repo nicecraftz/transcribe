@@ -23,7 +23,7 @@ from pathlib import Path
 from openai import OpenAI
 from rich.console import Console
 
-from . import audio, openrouter, prompts, subtitles
+from . import audio, openrouter, prompts, subtitles, timestamps
 from .costs import Costs
 from .parallel import run_parallel
 
@@ -106,7 +106,10 @@ def fingerprints(s: Settings) -> dict[Step, dict[str, str | None]]:
         },
         Step.NOTES: {
             "model": s.llm_model,
-            "prompt": _digest(prompts.notes_system(s.language_rule), prompts.notes_user("{text}", "{title}")),
+            "prompt": _digest(
+                prompts.notes_system(s.language_rule), prompts.notes_user("{text}", "{title}"),
+                prompts.NOTES_TIMESTAMPS,
+            ),
             "source": "raw transcript" if s.raw_only else "cleaned transcript",
         },
     }
@@ -306,6 +309,20 @@ def _write_subtitles(work: Path, out_dir: Path, raw_parts: list[str], console: C
     write_atomic(out_dir / "transcript.vtt", subtitles.to_vtt(cues))
 
 
+def _notes_input(
+    work: Path, raw_parts: list[str], cleaned_by_chunk: dict[int, str], text: str, s: Settings
+) -> tuple[str, bool]:
+    """The transcript to make notes from, with [mm:ss] markers when every chunk has word timings."""
+    timings = load_word_timings(work, len(raw_parts))
+    if any(part.strip() and words is None for part, words in zip(raw_parts, timings, strict=True)):
+        return text, False
+    if s.raw_only:
+        return timestamps.mark_raw([w for words in timings if words for w in words]), True
+    return timestamps.mark_cleaned(
+        [(cleaned, timings[i] or []) for i, cleaned in sorted(cleaned_by_chunk.items())]
+    ), True
+
+
 def _redo_message(plan: Plan, s: Settings) -> str:
     steps = [step.label for step in Step if step >= plan.redo_from and s.enabled(step)]
     listed = " and ".join(steps) if len(steps) < 3 else ", ".join(steps[:-1]) + " and " + steps[-1]
@@ -401,6 +418,7 @@ def process_recording(
 
     # 2. clean-up, one chunk at a time with a bit of context from the previous one
     text = raw_text
+    cleaned_by_chunk: dict[int, str] = {}
     if not s.raw_only:
         corrected_parts = []
         tail = ""
@@ -412,6 +430,7 @@ def process_recording(
                 recording=src.stem, chunk=f"chunk {i + 1}/{len(raw_parts)}",
             )
             corrected_parts.append(fixed)
+            cleaned_by_chunk[i] = fixed
             tail = fixed[-600:]
         text = "\n\n".join(corrected_parts)
         write_atomic(out_dir / "transcript.md", f"# {src.stem}\n\n{text}\n")
@@ -421,11 +440,12 @@ def process_recording(
         notes_cache = work / "notes.md"
         if not notes_cache.exists():
             console.print("  [green]generating notes[/green]")
+        notes_text, timed = _notes_input(work, raw_parts, cleaned_by_chunk, text, s)
         notes = _cached(
             notes_cache,
-            lambda: _priced(
-                costs, openrouter.make_notes(client, s.llm_model, text, src.name, s.language_rule)
-            ),
+            lambda: _priced(costs, openrouter.make_notes(
+                client, s.llm_model, notes_text, src.name, s.language_rule, timestamps=timed
+            )),
         )
         write_atomic(out_dir / "notes.md", notes + "\n")
 
