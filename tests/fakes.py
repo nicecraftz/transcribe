@@ -64,6 +64,10 @@ class FakeClient:
     notes: Callable[[str], str] = default_notes
     word_timings: bool = True  # False: the model returns text only, like one without word timings
     reasoning_mandatory: bool = False  # True: refuses requests that turn reasoning off, like OpenRouter does
+    notes_reasoning: str = ""  # streamed as `delta.reasoning` before the notes, like a reasoning model
+    notes_finish_reason: str = "stop"  # "length": the notes stop at the model's output limit
+    # How the clean-up calls end, in the order they are made; "stop" once the list runs out
+    cleanup_finish_reasons: list[str] = field(default_factory=list)
     # USD reported in `usage.cost` for each kind of call; None leaves the cost out of the response
     costs: dict[str, float | None] = field(default_factory=lambda: dict(DEFAULT_COSTS))
     calls: list[Call] = field(default_factory=list)
@@ -110,9 +114,34 @@ class FakeClient:
             content = self.cleanup(chunk_text)
         else:
             content = self.notes(user)
+        if kwargs.get("stream"):
+            return self._stream(content, "" if is_cleanup else self.notes_reasoning, self._usage(kind),
+                                self.notes_finish_reason)
+        if is_cleanup:
+            finish = self.cleanup_finish_reasons.pop(0) if self.cleanup_finish_reasons else "stop"
+        else:
+            finish = self.notes_finish_reason
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=self._usage(kind)
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason=finish)],
+            usage=self._usage(kind),
         )
+
+    @staticmethod
+    def _stream(content: str, reasoning: str, usage: SimpleNamespace, finish_reason: str = "stop"):
+        """Chunks like OpenRouter streams them: reasoning, then the text, an empty delta with the
+        finish reason, and the usage on its own."""
+        def delta(finish_reason: str | None = None, **fields) -> SimpleNamespace:
+            choice = SimpleNamespace(delta=SimpleNamespace(**fields), finish_reason=finish_reason)
+            return SimpleNamespace(choices=[choice], usage=None)
+
+        for piece in re.findall(r"\S*\s*", reasoning):
+            if piece:
+                yield delta(content=None, reasoning=piece)
+        for piece in re.findall(r"\S*\s*", content):
+            if piece:
+                yield delta(content=piece)
+        yield delta(content="", finish_reason=finish_reason)
+        yield SimpleNamespace(choices=[], usage=usage)
 
 
 def reasoning_off(call: Call) -> bool:

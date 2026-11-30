@@ -123,6 +123,22 @@ it isn't needed: on the default model it makes a call about 20× slower and 10�
 model starts rewriting instead of correcting. Notes keep the model's default. If a model can't turn
 reasoning off, clean-up uses its default instead.
 
+In a terminal, each step shows how it's going: transcription and clean-up get a bar with the chunks
+done, the elapsed time and an estimate of the time left; the notes get a spinner that says whether
+the model is still waiting, thinking or writing, with a rough count of the tokens so far. When the
+API fails and the request is retried (rate limit, timeout, server error), a line says so and why.
+The notes arrive as a stream: if it is cut off partway, or sends nothing for 10 minutes (30 before
+the model's first words, since some models think without showing it), the notes are asked for
+again from the start, up to twice. Notes that stop at the model's output limit count
+as a failure rather than being saved as if complete; what arrived is kept in
+`.work/notes.md.partial`, and the next run makes them again.
+When the output isn't a terminal (a pipe, a log file) nothing is redrawn: each chunk gets its own
+line instead.
+
+After each recording, `transcribe` prints how long each step that did work took (`time 7:21
+(transcription 2:51 · clean-up 0:48 · notes 3:42)`), and the notes line splits the model's time
+into thinking and writing. The run ends with its total time.
+
 After each recording, and at the end of the run, `transcribe` prints what the API calls cost, as
 reported by OpenRouter. Cached steps make no calls, so they cost nothing. If a response carries
 no cost, the total is shown as a lower bound (`≥ $0.0123`) rather than a wrong figure.

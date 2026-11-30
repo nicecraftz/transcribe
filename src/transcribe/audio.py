@@ -44,7 +44,7 @@ def duration_seconds(path: Path) -> float:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, errors="replace", check=True,
     ).stdout.strip()
     return float(out) if out and out != "N/A" else 0.0
 
@@ -67,7 +67,7 @@ def detect_silences(path: Path) -> list[tuple[float, float]]:
         ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vn",
          "-af", f"silencedetect=noise={SILENCE_NOISE_DB}dB:d={SILENCE_MIN_SECONDS}",
          "-f", "null", "-"],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, errors="replace", check=True,
     ).stderr
     silences: list[tuple[float, float]] = []
     start: float | None = None
@@ -138,13 +138,19 @@ def split_audio(path: Path, chunk_dir: Path, chunk_minutes: float) -> list[Path]
     tmp_dir = chunk_dir.with_name(chunk_dir.name + ".tmp")
     shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True)
-    subprocess.run(
+    # ffmpeg's messages are captured, not left to the terminal, where they would garble the
+    # spinner shown meanwhile; they are part of the error when it fails.
+    done = subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
          "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k",
          "-f", "segment", *segmenting, "-reset_timestamps", "1",
          str(tmp_dir / "chunk_%03d.mp3")],
-        check=True,
+        capture_output=True, text=True, errors="replace",
     )
+    if done.returncode != 0:
+        # The cause is often a line or two before ffmpeg's closing "Conversion failed!".
+        detail = " / ".join(done.stderr.strip().splitlines()[-3:]) or f"exit code {done.returncode}"
+        raise RuntimeError(f"ffmpeg could not split {path.name}: {detail}")
     if not any(tmp_dir.glob("chunk_*.mp3")):
         raise RuntimeError(f"ffmpeg produced no audio chunks for {path.name}")
     tmp_dir.rename(chunk_dir)
