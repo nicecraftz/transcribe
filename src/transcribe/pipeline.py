@@ -22,10 +22,12 @@ from pathlib import Path
 
 from openai import OpenAI
 from rich.console import Console
+from rich.markup import escape
 
 from . import audio, openrouter, prompts, subtitles, timestamps
 from .costs import Costs
 from .parallel import run_parallel
+from .progress import ChunkProgress, Spinner, Timings, clock
 
 LANGUAGE_NAMES = {
     "ar": "Arabic", "de": "German", "en": "English", "es": "Spanish", "fr": "French",
@@ -198,8 +200,20 @@ def _plan_from_settings(out_dir: Path, s: Settings) -> Plan:
     return Plan(skip=_final_file(out_dir, s).exists() and not missing)
 
 
-def _invalidate(work: Path, step: Step) -> None:
-    """Delete the cached results of `step` and of every step after it."""
+def _invalidate(work: Path, step: Step, s: Settings) -> None:
+    """Delete the results of `step` and of every step after it: cached in `work`, and the files made
+    next to it by the steps this run will make again. Otherwise a redo that fails would leave the old
+    files, which `plan_recording` would then take for the new ones. The files of steps this run
+    leaves out are kept: nothing would replace them."""
+    outputs = {
+        Step.TRANSCRIPTION: ["transcript_raw.md", "transcript.srt", "transcript.vtt"],
+        Step.CLEANUP: ["transcript.md"],
+        Step.NOTES: ["notes.md"],
+    }
+    for later, names in outputs.items():
+        if later >= step and s.enabled(later):
+            for name in names:
+                (work.parent / name).unlink(missing_ok=True)
     if step is Step.TRANSCRIPTION:
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
@@ -242,18 +256,29 @@ def _cached(path: Path, compute) -> str:
 
 
 def _transcribe(
-    client: OpenAI, src: Path, work: Path, s: Settings, console: Console, costs: Costs
+    client: OpenAI, src: Path, work: Path, s: Settings, console: Console, costs: Costs, timings: Timings
 ) -> list[str]:
     done = work / "transcription.done"
     if done.exists():
         parts = [p.read_text(encoding="utf-8") for p in sorted(work.glob("raw_*.txt"))]
         console.print(f"  [dim]transcription cached ({len(parts)} chunks)[/dim]")
         return parts
+    with timings.step(Step.TRANSCRIPTION.label):
+        parts = _transcribe_chunks(client, src, work, s, console, costs)
+    done.touch()  # before the chunks go, so a split is never redone for a finished transcription
+    if not s.keep_audio:
+        shutil.rmtree(work / "chunks", ignore_errors=True)
+    return parts
 
+
+def _transcribe_chunks(
+    client: OpenAI, src: Path, work: Path, s: Settings, console: Console, costs: Costs
+) -> list[str]:
     # Versions before the split became atomic used `audio/`, which may hold a partial split.
     shutil.rmtree(work / "audio", ignore_errors=True)
     minutes = audio.duration_seconds(src) / 60
-    chunks = audio.split_audio(src, work / "chunks", s.chunk_minutes)
+    with Spinner(console, "splitting audio", log=False):
+        chunks = audio.split_audio(src, work / "chunks", s.chunk_minutes)
     console.print(f"  duration {minutes:.1f} min → {len(chunks)} chunk(s)")
 
     # Measured, not i × chunk length: real chunk lengths drift by a few milliseconds.
@@ -276,16 +301,19 @@ def _transcribe(
         write_atomic(cache_file(i), result.text)
         return result.text
 
-    run_parallel(
-        [lambda i=i: transcribe_chunk(i) for i in todo],
-        s.jobs,
-        on_done=lambda n: console.print(f"  [cyan]transcribed[/cyan] chunk {todo[n] + 1}/{len(chunks)}"),
-    )
-    parts = [cache_file(i).read_text(encoding="utf-8") for i in range(len(chunks))]
-    done.touch()
-    if not s.keep_audio:
-        shutil.rmtree(work / "chunks", ignore_errors=True)
-    return parts
+    if todo:
+        with ChunkProgress(
+            console, "transcribing", len(chunks), cached=len(chunks) - len(todo), jobs=s.jobs
+        ) as bar:
+            run_parallel(
+                [lambda i=i: transcribe_chunk(i) for i in todo],
+                s.jobs,
+                on_done=lambda n: bar.advance(
+                    f"  [cyan]transcribed[/cyan] chunk {todo[n] + 1}/{len(chunks)}"
+                ),
+            )
+        console.print(f"  [cyan]✓ transcribed[/cyan] {_chunks(len(todo))} in {clock(bar.elapsed)}")
+    return [cache_file(i).read_text(encoding="utf-8") for i in range(len(chunks))]
 
 
 def _words_file(work: Path, i: int) -> Path:
@@ -345,6 +373,8 @@ def _redo_message(plan: Plan, s: Settings) -> str:
 
 def _priced(costs: Costs, result: openrouter.ChatResult) -> str:
     costs.add(result.cost)
+    for _ in range(result.interrupted):  # billed for what they generated, at a cost never reported
+        costs.add(None)
     return result.text
 
 
@@ -372,7 +402,7 @@ CONTEXT_CHARS = 600  # how much of the previous chunk's raw text each clean-up c
 
 def _clean_up(
     client: OpenAI, raw_parts: list[str], work: Path, s: Settings, console: Console, costs: Costs,
-    recording: str,
+    recording: str, timings: Timings,
 ) -> dict[int, str]:
     """Clean up every non-empty chunk, up to `s.jobs` at a time, and return them by chunk index.
 
@@ -396,39 +426,150 @@ def _clean_up(
         console.print(f"  [dim]{len(indexes) - len(todo)} chunk(s) already cleaned up[/dim]")
 
     def clean_up_chunk(i: int) -> str:
-        def attempt() -> str:
-            return _priced(costs, openrouter.correct(
+        def attempt() -> openrouter.ChatResult:
+            result = openrouter.correct(
                 client, s.llm_model, raw_parts[i], context[i], s.cleanup_system(), s.cleanup_reasoning,
-            ))
+            )
+            _priced(costs, result)
+            return result
 
-        cleaned = attempt()
-        if _too_short(raw_parts[i], cleaned):
-            cleaned = max(cleaned, attempt(), key=lambda t: len(t.strip()))
+        results = [attempt()]
+        if results[0].cut_off or _too_short(raw_parts[i], results[0].text):
+            results.append(attempt())
+        # A text cut off partway has lost its end: never keep one.
+        whole = [r.text for r in results if not r.cut_off]
+        if not whole:
+            causes = " and then ".join(dict.fromkeys(r.why_cut_off(s.llm_model) for r in results))
+            at_limit = any(r.finish_reason == "length" for r in results)
+            advice = ("Try a shorter --chunk-minutes, or a model with a longer output." if at_limit
+                      else "Run again to retry, or use another model.")
+            raise RuntimeError(
+                f"the clean-up of chunk {i + 1}/{len(raw_parts)} was cut off {causes}, twice. {advice}"
+            )
+        cleaned = max(whole, key=lambda t: len(t.strip()))
         write_atomic(cache_file(i), cleaned)
         return cleaned
 
-    run_parallel(
-        [lambda i=i: clean_up_chunk(i) for i in todo],
-        s.jobs,
-        on_done=lambda n: console.print(
-            f"  [magenta]cleaned up[/magenta] chunk {todo[n] + 1}/{len(raw_parts)}"
-        ),
-    )
+    if todo:
+        with (
+            timings.step(Step.CLEANUP.label),
+            # Over all the chunks, like the per-chunk lines: silent ones have nothing to clean up.
+            ChunkProgress(
+                console, "cleaning up", len(raw_parts), cached=len(raw_parts) - len(todo), jobs=s.jobs
+            ) as bar,
+        ):
+            run_parallel(
+                [lambda i=i: clean_up_chunk(i) for i in todo],
+                s.jobs,
+                on_done=lambda n: bar.advance(
+                    f"  [magenta]cleaned up[/magenta] chunk {todo[n] + 1}/{len(raw_parts)}"
+                ),
+            )
+        console.print(f"  [magenta]✓ cleaned up[/magenta] {_chunks(len(todo))} in {clock(bar.elapsed)}")
     cleaned = {i: cache_file(i).read_text(encoding="utf-8") for i in indexes}
     for i in indexes:
         if _too_short(raw_parts[i], cleaned[i]):
             console.print(
-                f"  [yellow]⚠ {recording} chunk {i + 1}/{len(raw_parts)}: clean-up kept "
+                f"  [yellow]⚠ {escape(recording)} chunk {i + 1}/{len(raw_parts)}: clean-up kept "
                 f"{cleanup_ratio(raw_parts[i], cleaned[i]):.0%} of the text — check transcript.md[/yellow]"
             )
     return cleaned
 
 
+def _chunks(n: int) -> str:
+    return f"{n} chunk{'s' if n != 1 else ''}"
+
+
+def _make_notes(
+    client: OpenAI, text: str, title: str, timed: bool, s: Settings, console: Console, costs: Costs,
+    work: Path,
+) -> str:
+    """One streamed call, shown as a spinner that says whether the model is thinking or writing.
+
+    Notes cut off partway (at the model's output limit, say) are an error, so they are never cached
+    as if whole: what arrived is kept in `notes.md.partial`, and a new run makes them again.
+    """
+    # Where the current attempt's time went, by what the model was doing ("waiting" until its
+    # first words), and since when it has been doing it. `began`: when the attempt began, later than
+    # 0 after a stream was cut off and retried.
+    spent: dict[str, float] = {}
+    doing_now, since, began = "waiting", 0.0, 0.0
+    retries = 0
+
+    partial = work / "notes.md.partial"
+    partial.unlink(missing_ok=True)  # from an earlier run, whose notes were cut off: out of date now
+
+    spinner = Spinner(console, "[green]generating notes[/green]")
+    spinner.status = "waiting for the model"
+    with spinner:
+        def on_progress(doing: str, chars: int) -> None:
+            nonlocal doing_now, since, began, retries
+            now = spinner.elapsed
+            if doing == "retrying":  # the stream was cut off: wait a moment, then start over
+                retries += 1
+                spinner.status = f"retrying ({retries})"
+                return
+            if doing == "restarting":  # the answer starts over, now
+                spent.clear()
+                doing_now, since, began = "waiting", now, now
+                spinner.status = "waiting for the model"
+                return
+            if doing != doing_now:
+                spent[doing_now] = spent.get(doing_now, 0.0) + now - since
+                doing_now, since = doing, now
+            # About 4 characters per token: enough to see that the answer keeps coming.
+            spinner.status = f"{doing}… ~{_thousands(chars / 4)} tokens"
+
+        try:
+            result = openrouter.make_notes(
+                client, s.llm_model, text, title, s.notes_system(), timestamps=timed, on_progress=on_progress,
+            )
+        except openrouter.StreamFailed as e:
+            for _ in range(e.interrupted):  # billed for what they generated, at a cost never reported
+                costs.add(None)
+            raise
+        notes = _priced(costs, result)
+        elapsed = spinner.elapsed
+
+    if result.cut_off:
+        why = f"the notes were cut off {result.why_cut_off(s.llm_model)}"
+        at_limit = result.finish_reason == "length"
+        if not notes:
+            raise RuntimeError(
+                f"{why} before the model had written any. "
+                + ("It was still thinking: use a model with a longer output, or one that thinks less."
+                   if at_limit else "Run again to retry, or use another model.")
+            )
+        write_atomic(partial, notes)
+        raise RuntimeError(f"{why}; what arrived is in {partial}. Run again to retry, or use "
+                           + ("a model with a longer output." if at_limit else "another model."))
+
+    if not notes:
+        raise RuntimeError(f"{s.llm_model} answered with empty notes")
+    # Where the time went; the parts add up to the total. Not worth a breakdown when it was all writing.
+    spent[doing_now] = spent.get(doing_now, 0.0) + elapsed - since
+    shown = [(name, spent[name]) for name in ("waiting", "thinking", "writing")
+             if name in spent and (name != "waiting" or clock(spent[name]) != "0:00")]
+    parts = [", ".join(f"{name} {clock(t)}" for name, t in shown)] if len(shown) > 1 else []
+    if retries:
+        parts.append(f"{retries} retr{'y' if retries == 1 else 'ies'}, {clock(began)} lost")
+    split = f" ({'; '.join(parts)})" if parts else ""
+    console.print(f"  [green]✓ notes[/green] in {clock(elapsed)}{split}")
+    return notes
+
+
+def _thousands(n: float) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else f"{n:.0f}"
+
+
 def process_recording(
-    client: OpenAI, src: Path, out_dir: Path, s: Settings, console: Console, costs: Costs | None = None
+    client: OpenAI, src: Path, out_dir: Path, s: Settings, console: Console, costs: Costs | None = None,
+    timings: Timings | None = None,
 ) -> Path:
-    """Process one recording. The cost of every API call made is added to `costs`."""
+    """Process one recording. The cost of every API call made is added to `costs`, and how long
+    each step that did work took to `timings`."""
     costs = costs if costs is not None else Costs()
+    timings = timings if timings is not None else Timings()
     plan = plan_recording(out_dir, s)
     work = out_dir / ".work"
     if plan.skip:
@@ -443,7 +584,7 @@ def process_recording(
         manifest = _adopt_legacy(work, out_dir, s)
     if plan.redo_from is not None:
         console.print(_redo_message(plan, s))
-        _invalidate(work, plan.redo_from)
+        _invalidate(work, plan.redo_from, s)
         manifest = {k: v for k, v in manifest.items() if Step[k.upper()] < plan.redo_from}
     # From here on, every cached result in `work` is made with the current settings.
     current = fingerprints(s)
@@ -453,7 +594,7 @@ def process_recording(
     _write_manifest(work, manifest)
 
     # 1. transcription
-    raw_parts = _transcribe(client, src, work, s, console, costs)
+    raw_parts = _transcribe(client, src, work, s, console, costs, timings)
     raw_text = "\n\n".join(p for p in raw_parts if p)
     write_atomic(out_dir / "transcript_raw.md", f"# {src.stem}\n\n{raw_text}\n")
     _write_subtitles(work, out_dir, raw_parts, console)
@@ -466,22 +607,19 @@ def process_recording(
     text = raw_text
     cleaned_by_chunk: dict[int, str] = {}
     if not s.raw_only:
-        cleaned_by_chunk = _clean_up(client, raw_parts, work, s, console, costs, recording=src.stem)
+        cleaned_by_chunk = _clean_up(client, raw_parts, work, s, console, costs, src.stem, timings)
         text = "\n\n".join(cleaned_by_chunk[i] for i in sorted(cleaned_by_chunk))
         write_atomic(out_dir / "transcript.md", f"# {src.stem}\n\n{text}\n")
 
     # 3. notes (opt-in)
     if s.make_notes:
-        notes_cache = work / "notes.md"
-        if not notes_cache.exists():
-            console.print("  [green]generating notes[/green]")
         notes_text, timed = _notes_input(work, raw_parts, cleaned_by_chunk, text, s)
-        notes = _cached(
-            notes_cache,
-            lambda: _priced(costs, openrouter.make_notes(
-                client, s.llm_model, notes_text, src.name, s.notes_system(), timestamps=timed
-            )),
-        )
+
+        def make_notes() -> str:
+            with timings.step(Step.NOTES.label):
+                return _make_notes(client, notes_text, src.name, timed, s, console, costs, work)
+
+        notes = _cached(work / "notes.md", make_notes)
         write_atomic(out_dir / "notes.md", notes + "\n")
 
     return out_dir

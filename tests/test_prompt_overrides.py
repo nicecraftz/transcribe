@@ -63,7 +63,9 @@ def test_an_empty_prompt_file_falls_back_with_a_warning(run, prompts_folder, cap
     assert run(client) == 0
 
     assert client.of("cleanup")[0].system == prompts.correction_system(RULE)
-    assert "cleanup.md is empty: using the built-in prompt instead" in capsys.readouterr().out
+    # Whitespace collapsed: rich wraps the line when the temporary folder's path is long.
+    output = " ".join(capsys.readouterr().out.split())
+    assert "cleanup.md is empty: using the built-in prompt instead" in output
 
 
 def test_editing_a_prompt_file_redoes_only_the_affected_steps(run, prompts_folder):

@@ -7,14 +7,18 @@ import math
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
+from openai import OpenAI
 from rich.console import Console
+from rich.markup import escape
 
 from . import audio, openrouter, prompts
 from .costs import Costs
 from .pipeline import Settings, Step, output_folders, plan_recording, process_recording
+from .progress import Timings, clock, report_retries
 
 DEFAULT_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2"
 DEFAULT_LLM_MODEL = "tencent/hy4-flash"
@@ -102,17 +106,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def _clock(seconds: float) -> str:
-    m, s = divmod(round(seconds), 60)
-    h, m = divmod(m, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
-
-
 def _dry_run(
     recordings: list[Path], folders: dict[Path, Path], src_dir: Path, settings: Settings, console: Console
 ) -> None:
     """Show what a run would do, using the same decisions as a real run. Calls no API, writes nothing."""
-    console.print(f"[bold]Dry run:[/bold] {len(recordings)} recording(s) in {src_dir}"
+    console.print(f"[bold]Dry run:[/bold] {len(recordings)} recording(s) in {escape(str(src_dir))}"
                   " (nothing is sent or written)\n")
     chunk_length = audio.chunk_seconds(settings.chunk_minutes)
     to_process = to_skip = chunks_total = 0
@@ -123,7 +121,7 @@ def _dry_run(
         try:
             seconds = audio.duration_seconds(rec)
         except (subprocess.CalledProcessError, ValueError):
-            console.print(f"  {rel}  [red]can't read duration[/red]")
+            console.print(f"  {escape(str(rel))}  [red]can't read duration[/red]")
             continue
         chunks = max(1, math.ceil(seconds / chunk_length)) if chunk_length > 0 else 1
         seconds_total += seconds
@@ -136,7 +134,7 @@ def _dry_run(
             status = "[green]process[/green]"
             if plan.redo_from is not None and (folders[rec] / ".work").is_dir():
                 status = f"[yellow]redo from {plan.redo_from.label}[/yellow] ({plan.reason})"
-        console.print(f"  {rel}  {_clock(seconds)}  ~{chunks} chunk(s)  {status}")
+        console.print(f"  {escape(str(rel))}  {clock(seconds)}  ~{chunks} chunk(s)  {status}")
     console.print(
         f"\n{len(recordings)} recording(s): {to_process} to process, {to_skip} to skip · "
         f"{seconds_total / 60:.1f} min of audio · ~{chunks_total} chunk(s) to process"
@@ -172,7 +170,7 @@ def main(argv: list[str] | None = None) -> None:
 
     used, overrides, empty = prompts.load_overrides(prompts_dir())
     for path in empty:
-        console.print(f"[yellow]{path} is empty: using the built-in prompt instead[/yellow]")
+        console.print(f"[yellow]{escape(str(path))} is empty: using the built-in prompt instead[/yellow]")
     for step, path in used.items():
         console.print(f"using custom {'clean-up' if step == 'cleanup' else step} prompt: {path}")
 
@@ -195,22 +193,43 @@ def main(argv: list[str] | None = None) -> None:
         return
     client = openrouter.make_client(api_key)
 
-    console.print(f"[bold]{len(recordings)} recording(s)[/bold] in {src_dir}")
+    console.print(f"[bold]{len(recordings)} recording(s)[/bold] in {escape(str(src_dir))}")
     console.print(f"transcription: {settings.transcribe_model}  ·  llm: {settings.llm_model}"
                   f"  ·  notes: {'on' if settings.make_notes else 'off'}")
-    console.print(f"output: {out_root}\n")
+    console.print(f"output: {escape(str(out_root))}\n")
 
+    started = time.monotonic()
+    with report_retries(console):
+        failed, total = _process_all(client, recordings, folders, src_dir, settings, console)
+
+    console.print(f"total cost {total.describe()}")
+    console.print(f"total time {clock(time.monotonic() - started)}")
+
+    if failed:
+        console.print(f"[red]{len(failed)} file(s) failed:[/red] " + escape(", ".join(map(str, failed))))
+        console.print("Run the command again to retry: completed steps are not repeated.")
+        sys.exit(1)
+    console.print("[bold green]Done.[/bold green]")
+
+
+def _process_all(
+    client: OpenAI, recordings: list[Path], folders: dict[Path, Path], src_dir: Path, settings: Settings,
+    console: Console,
+) -> tuple[list[Path], Costs]:
+    """Process every recording, carrying on past the ones that fail. Returns those and the run's cost."""
     failed = []
     total = Costs()
     for n, rec in enumerate(recordings, 1):
         rel = rec.relative_to(src_dir)
-        console.print(f"[bold]({n}/{len(recordings)}) {rel}[/bold]")
-        costs = Costs()
+        console.print(f"[bold]({n}/{len(recordings)}) {escape(str(rel))}[/bold]")
+        costs, timings = Costs(), Timings()
         try:
-            out = process_recording(client, rec, folders[rec], settings, console, costs)
+            out = process_recording(client, rec, folders[rec], settings, console, costs, timings)
             if costs.calls:
                 console.print(f"  cost {costs.describe()}")
-            console.print(f"  [green]✓[/green] {out}\n")
+            if timings.seconds:
+                console.print(f"  time {timings.describe()}")
+            console.print(f"  [green]✓[/green] {escape(str(out))}\n")
         except KeyboardInterrupt:
             if settings.redo is not None:
                 console.print("\n[yellow]Interrupted. To resume, run the same command again "
@@ -221,15 +240,12 @@ def main(argv: list[str] | None = None) -> None:
         except Exception as e:  # one broken file shouldn't stop the others
             if costs.calls:
                 console.print(f"  cost {costs.describe()}")
-            console.print(f"  [red]✗ error:[/red] {e}\n")
+            if timings.seconds:
+                console.print(f"  time {timings.describe()}")
+            # Error text and file names are printed as they are, not read as rich markup: ffmpeg's
+            # messages, for one, open with tags like `[in#0 @ 0x…]`.
+            console.print(f"  [red]✗ error:[/red] {escape(str(e))}\n")
             failed.append(rel)
         finally:
             total.add_all(costs)  # calls made before a failure were still billed
-
-    console.print(f"total cost {total.describe()}")
-
-    if failed:
-        console.print(f"[red]{len(failed)} file(s) failed:[/red] " + ", ".join(map(str, failed)))
-        console.print("Run the command again to retry: completed steps are not repeated.")
-        sys.exit(1)
-    console.print("[bold green]Done.[/bold green]")
+    return failed, total
